@@ -19,7 +19,7 @@ also requires `jq`.
 make build
 ```
 
-The build uses `e-token/Cargo.toml` and produces
+The build uses `program/Cargo.toml` and produces
 `target/deploy/ephemeral_token_program.so` as SBPF v3, the version clusters
 with SIMD-0500 active deploy. Set `SBPF_ARCH` to build another version, for
 example `make build SBPF_ARCH=v0`.
@@ -33,10 +33,10 @@ make test
 The target runs `cargo test-sbf` with program logging enabled. To select a test:
 
 ```bash
-cargo test-sbf --manifest-path e-token/Cargo.toml --arch v3 --features logging delegate_ephemeral_ata
+cargo test-sbf --manifest-path program/Cargo.toml --arch v3 --features logging delegate_ephemeral_ata
 ```
 
-Tests under [`e-token/tests`](../e-token/tests) exercise accounting, delegation,
+Tests under [`program/tests`](../program/tests) exercise accounting, delegation,
 permissions, shuttle flows, and queue behavior. Scheduling mocks capture
 requests without executing them; use the live-validator suite to check
 scheduled settlement.
