@@ -1,0 +1,145 @@
+name: Release Private Payment API
+
+# Cuts a tagged draft GitHub Release (`spl-tokens-api@vX.Y.Z`) for the
+# Cloudflare Worker HTTP API in `api/`. Publishing the draft after reviewing
+# the notes triggers `notify-breaking-release.yml` when a `## Breaking Changes`
+# section is present.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version matching api/package.json (for example 0.2.0; leave empty to use api/package.json)
+        required: false
+        type: string
+        default: ""
+      prerelease:
+        description: Mark the drafted GitHub Release as a pre-release
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-private-payment-api
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Tag and draft Private Payment API release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require main branch
+        if: github.ref != 'refs/heads/main'
+        shell: bash
+        run: |
+          echo "::error::Private Payment API releases must be cut from main."
+          exit 1
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: yarn
+          cache-dependency-path: api/yarn.lock
+
+      - name: Validate API package
+        working-directory: api
+        run: |
+          yarn install --frozen-lockfile
+          yarn lint
+          yarn typecheck
+          yarn test
+
+      - name: Verify version and tag
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          pkg_version="$(node -p 'require("./api/package.json").version')"
+          requested="${INPUT_VERSION#v}"
+          version="${requested:-$pkg_version}"
+
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Version '${version}' is not valid semver."
+            exit 1
+          fi
+
+          if [ "$version" != "$pkg_version" ]; then
+            echo "::error::Requested version '${version}' does not match api/package.json version '${pkg_version}'. Bump api/package.json on main first."
+            exit 1
+          fi
+
+          tag="spl-tokens-api@v${version}"
+          if git rev-parse --verify --quiet "refs/tags/${tag}" > /dev/null; then
+            echo "::error::Tag '${tag}' already exists."
+            exit 1
+          fi
+
+          prev_tag="$(git tag --list 'spl-tokens-api@v*' --sort=-v:refname | head -n 1 || true)"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "prev_tag=${prev_tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Push tag and draft GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          PREV_TAG: ${{ steps.meta.outputs.prev_tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag --annotate "$TAG" --message "Private Payment API v${VERSION}" HEAD
+          git push origin "refs/tags/${TAG}"
+
+          notes_file="$(mktemp)"
+          {
+            echo "<!-- Add a '## Breaking Changes' section below before publishing if this release breaks existing API clients (triggers a Telegram announcement). -->"
+            echo ""
+            echo "## Changes"
+            echo ""
+            if [ -n "$PREV_TAG" ]; then
+              changes="$(git log --no-merges --pretty=format:'- %s (%h)' "${PREV_TAG}..HEAD" -- api)"
+            else
+              changes="$(git log --no-merges -n 20 --pretty=format:'- %s (%h)' HEAD -- api)"
+            fi
+            if [ -n "$changes" ]; then
+              echo "$changes"
+            else
+              echo "- Maintenance release."
+            fi
+            if [ -n "$PREV_TAG" ]; then
+              echo ""
+              echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${TAG}"
+            fi
+          } > "$notes_file"
+
+          args=(
+            release create "$TAG"
+            --draft
+            --verify-tag
+            --target main
+            --latest=false
+            --title "Private Payment API v${VERSION}"
+            --notes-file "$notes_file"
+          )
+          if [ "$PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+
+          gh "${args[@]}"
+          echo "Drafted release ${TAG}. Review notes and publish to trigger notifications." >> "$GITHUB_STEP_SUMMARY"
