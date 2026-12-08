@@ -15,6 +15,6 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - uses: magicblock-labs/.github/actions/verify-program-remote@405ea5309c82dfe13fe2241713b883a34f609a02
+      - uses: magicblock-labs/.github/actions/verify-program-remote@7a5f7a9846dbb925d61fe4c3f37fc1304f98e3cd
         with:
           program-id: SPLxh1LVZzEkX99H6rqYizhytLWPZVV296zyYDPagv2
