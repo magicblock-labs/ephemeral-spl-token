@@ -43,13 +43,14 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
 
-      - uses: magicblock-labs/.github/actions/squads-program-upgrade@405ea5309c82dfe13fe2241713b883a34f609a02
+      - uses: magicblock-labs/.github/actions/squads-program-upgrade@7a5f7a9846dbb925d61fe4c3f37fc1304f98e3cd
         with:
           rpc-url: ${{ secrets.RPC_URL }}
           proposer-keypair: ${{ secrets.SQUADS_PROPOSER_KEYPAIR }}
           multisig: ${{ vars.SQUADS_MULTISIG_PDA }}
           program-id: SPLxh1LVZzEkX99H6rqYizhytLWPZVV296zyYDPagv2
           library-name: ephemeral_token_program
-          solana-version: v3.1.5
+          arch: v3
+          solana-version: v4.4.2
           proposal-name: ${{ inputs.proposal_name }}
           dry-run: ${{ inputs.dry_run }}

@@ -32,5 +32,5 @@ to request remote verification for explorers.
 
 The [proposal workflow](../.github/workflows/propose-program-upgrade.yml) defines
 cluster environments, credentials, the program ID, and the upgrade build's
-Solana version. The [remote verification workflow](../.github/workflows/verify-program-remote.yml)
+Solana and SBPF versions (v3, which clusters with SIMD-0500 active require). The [remote verification workflow](../.github/workflows/verify-program-remote.yml)
 requests verification separately after execution.
