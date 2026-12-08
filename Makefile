@@ -14,6 +14,10 @@ SHELL := /bin/bash
 BASELINE ?= metrics/baseline.json
 CURRENT ?= metrics/current.json
 
+# SBPF version of the program binary. Pinned so every toolchain builds the
+# version clusters deploy (SIMD-0500), whatever its own default.
+SBPF_ARCH ?= v3
+
 # --- e2e configuration ------------------------------------------------------
 # Set SKIP_BASE_VALIDATOR=1 / SKIP_ER_VALIDATOR=1 to reuse a validator that is
 # already running instead of having the test spawn (and later kill) its own.
@@ -38,7 +42,7 @@ E2E_ER_STORAGE ?= .e2e/er-storage
 
 help:
 	@echo "Targets:"
-	@echo "  build               cargo build-sbf"
+	@echo "  build               cargo build-sbf (SBPF $(SBPF_ARCH); override with SBPF_ARCH=)"
 	@echo "  test                Run the in-process (program-test) suite"
 	@echo "  test-e2e            Run the live-validator e2e test (spawns both validators)"
 	@echo "  e2e-base-validator  Run a base validator in the foreground, for reuse across e2e runs"
@@ -55,25 +59,25 @@ help:
 
 test-current:
 	rm -f $(CURRENT)
-	METRICS_PATH=$(CURRENT) cargo test-sbf --manifest-path $(PROGRAM_MANIFEST)
+	METRICS_PATH=$(CURRENT) cargo test-sbf --manifest-path $(PROGRAM_MANIFEST) --arch $(SBPF_ARCH)
 	jq -S . $(CURRENT) > $(CURRENT).tmp && mv $(CURRENT).tmp $(CURRENT)
 
 test-baseline:
 	rm -f $(BASELINE)
-	METRICS_PATH=$(BASELINE) cargo test-sbf --manifest-path $(PROGRAM_MANIFEST)
+	METRICS_PATH=$(BASELINE) cargo test-sbf --manifest-path $(PROGRAM_MANIFEST) --arch $(SBPF_ARCH)
 	jq -S . $(BASELINE) > $(BASELINE).tmp && mv $(BASELINE).tmp $(BASELINE)
 
 compare:
 	cargo run -p compare-metrics -- $(COMPARE_ARGS) $(BASELINE) $(CURRENT)
 
 build:
-	@cargo build-sbf --manifest-path $(PROGRAM_MANIFEST)
+	@cargo build-sbf --manifest-path $(PROGRAM_MANIFEST) --arch $(SBPF_ARCH)
 
 build-e2e:
-	@cargo build-sbf --manifest-path $(PROGRAM_MANIFEST) --features logging
+	@cargo build-sbf --manifest-path $(PROGRAM_MANIFEST) --arch $(SBPF_ARCH) --features logging
 
 test:
-	RUST_LOG=off cargo test-sbf --manifest-path $(PROGRAM_MANIFEST) --features logging
+	RUST_LOG=off cargo test-sbf --manifest-path $(PROGRAM_MANIFEST) --arch $(SBPF_ARCH) --features logging
 
 # --- e2e --------------------------------------------------------------------
 #

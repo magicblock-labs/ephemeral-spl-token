@@ -46,9 +46,9 @@ solana-keypair = { workspace = true }
 solana-program = { workspace = true }
 solana-program-test = { workspace = true }
 solana-signer = { workspace = true }
-solana-transaction = { workspace = true }
+solana-transaction = "4.1"
 solana-system-interface = { workspace = true }
-solana-account = { workspace = true }
+solana-account = "4.3"
 spl-token-interface = { workspace = true }
 magicblock-delegation-program-api = { workspace = true, default-features = true }
 #magicblock-magic-program-api = "=0.8.7"
