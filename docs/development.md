@@ -12,7 +12,7 @@ Run the commands below from the repository root.
 ## Requirements and build
 
 Use the Rust toolchain pinned in [`rust-toolchain.toml`](../rust-toolchain.toml).
-Install Solana CLI `3.1.5` with SBF build/test tooling. Compute-unit collection
+Install Solana CLI `4.4.2` with SBF build/test tooling. Compute-unit collection
 also requires `jq`.
 
 ```bash
@@ -20,7 +20,9 @@ make build
 ```
 
 The build uses `e-token/Cargo.toml` and produces
-`target/deploy/ephemeral_token_program.so`.
+`target/deploy/ephemeral_token_program.so` as SBPF v3, the version clusters
+with SIMD-0500 active deploy. Set `SBPF_ARCH` to build another version, for
+example `make build SBPF_ARCH=v0`.
 
 ## In-process tests
 
@@ -31,7 +33,7 @@ make test
 The target runs `cargo test-sbf` with program logging enabled. To select a test:
 
 ```bash
-cargo test-sbf --manifest-path e-token/Cargo.toml --features logging delegate_ephemeral_ata
+cargo test-sbf --manifest-path e-token/Cargo.toml --arch v3 --features logging delegate_ephemeral_ata
 ```
 
 Tests under [`e-token/tests`](../e-token/tests) exercise accounting, delegation,

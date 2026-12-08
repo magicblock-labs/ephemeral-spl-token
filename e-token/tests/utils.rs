@@ -27,7 +27,6 @@ use solana_program::{
     program::{invoke, invoke_signed},
     program_error::ProgramError,
     rent::Rent,
-    sysvar::Sysvar,
 };
 use solana_program_pack::Pack;
 use solana_program_test::{processor, read_file, ProgramTest, ProgramTestContext};
@@ -286,7 +285,8 @@ fn process_associated_token_program_mock(
         return Ok(());
     }
 
-    let lamports = Rent::get()?.minimum_balance(SplAccount::LEN);
+    // Off-chain `Sysvar::get` is unsupported; program-test's genesis uses the default rent.
+    let lamports = Rent::default().minimum_balance(SplAccount::LEN);
     let bump = [bump_seed];
     let ata_signer_seeds: &[&[u8]] = &[
         wallet.key.as_ref(),

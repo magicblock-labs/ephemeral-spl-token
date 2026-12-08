@@ -38,7 +38,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       CARGO_TERM_COLOR: always
-      SOLANA_VERSION: 3.1.5
+      SOLANA_VERSION: 4.4.2
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -83,7 +83,7 @@ jobs:
 
       - name: Run SBF tests with logging feature
         run: |
-          cargo test-sbf --manifest-path e-token/Cargo.toml --features logging
+          cargo test-sbf --manifest-path e-token/Cargo.toml --arch v3 --features logging
 
       - name: Upload test logs on failure
         if: failure()
@@ -102,7 +102,7 @@ jobs:
     timeout-minutes: 20
     env:
       CARGO_TERM_COLOR: always
-      SOLANA_VERSION: 3.1.5
+      SOLANA_VERSION: 4.4.2
       VALIDATOR_VERSION: 0.13.20
     steps:
       - name: Checkout repository
