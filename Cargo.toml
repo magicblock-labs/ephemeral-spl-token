@@ -27,7 +27,7 @@ lint = "nightly-2025-02-16"
 [workspace.dependencies]
 ephemeral-rollups-pinocchio = "0.16.2"
 ephemeral-rollups-sdk = { version = "0.16.2", features = ["spl"] }
-wheels = { git = "https://github.com/magicblock-labs/magicblock-wheels.git", rev = "9aa3dbbea23ae428c61625dca58aca7ca3ad0e2a" }
+wheels = "0.1.0-alpha.2"
 
 pinocchio = { version = "0.10.1", features = ["cpi"] }
 solana-address = { version = "2.0", features = ["curve25519"] }
