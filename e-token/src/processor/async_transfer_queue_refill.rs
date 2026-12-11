@@ -15,7 +15,7 @@ use crate::processor::internal::{
     rent_pda::{RENT_PDA, RENT_PDA_BUMP, RENT_PDA_SEED},
     transfer_queue_refill::{refill_transfer_queue_amounts, validate_queue_refill_state_address, validate_rent_pda},
 };
-const START_ASYNC_LAMPORTS_TRANSFER_CPI_ACCOUNTS: usize = 11;
+const ASYNC_LAMPORTS_TRANSFER_CPI_ACCOUNTS: usize = 11;
 
 ///
 /// Executes on:
@@ -153,7 +153,7 @@ fn trigger_queue_refill_via_sponsored_transfer(
     let rent_signer_seeds = [Seed::from(RENT_PDA_SEED), Seed::from(&rent_bump_seed)];
     let rent_signer = Signer::from(&rent_signer_seeds);
 
-    invoke_signed_with_bounds::<START_ASYNC_LAMPORTS_TRANSFER_CPI_ACCOUNTS>(
+    invoke_signed_with_bounds::<ASYNC_LAMPORTS_TRANSFER_CPI_ACCOUNTS>(
         &sponsored_transfer_instruction,
         &sponsored_transfer_account_refs,
         core::slice::from_ref(&rent_signer),

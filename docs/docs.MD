@@ -45,7 +45,7 @@ sequenceDiagram
     ET->>GV: owner_source_token -> vault_token (amount)
     ET->>Q: Enqueue queued transfer items<br/>Store destination owner + ready_at + flags per split
 
-    ER->>ET: Action 3<br/>START_ASYNC_SHUTTLE_CLOSE
+    ER->>ET: Action 3<br/>ASYNC_SHUTTLE_CLOSE
     ET->>MG: commit_and_undelegate()<br/>schedule SETTLE_AND_CLOSE_SHUTTLE_INTENT
     MG->>ET: SETTLE_AND_CLOSE_SHUTTLE_INTENT
     ET->>RP: Refund shuttle rents and close temporary shuttle accounts
