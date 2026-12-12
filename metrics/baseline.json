@@ -38,16 +38,16 @@
   "async_shuttle_transfer::start": {
     "compute_units_consumed": 80961
   },
-  "async_private_transfer::queue::exact_in": {
+  "async_queued_private_transfer::queue::exact_in": {
     "compute_units_consumed": 28490
   },
-  "async_private_transfer::queue::exact_out": {
+  "async_queued_private_transfer::queue::exact_out": {
     "compute_units_consumed": 28490
   },
-  "async_private_transfer::shuttle::exact_in": {
+  "async_queued_private_transfer::shuttle::exact_in": {
     "compute_units_consumed": 129090
   },
-  "async_private_transfer::shuttle::exact_out": {
+  "async_queued_private_transfer::shuttle::exact_out": {
     "compute_units_consumed": 129091
   },
   "del_tq::delegate": {

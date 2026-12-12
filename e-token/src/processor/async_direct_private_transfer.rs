@@ -7,7 +7,7 @@ use dlp_api::{
 };
 use ephemeral_rollups_pinocchio::consts::MAGIC_PROGRAM_ID;
 use ephemeral_spl_api::{
-    instruction::ESplInstruction, instructions::AsyncPrivateTransferToEncryptedDestinationArgs, require,
+    instruction::ESplInstruction, instructions::AsyncDirectPrivateTransferArgs, require,
     require_n_accounts,
 };
 use pinocchio::{error::ProgramError, AccountView, ProgramResult};
@@ -49,14 +49,14 @@ use crate::processor::internal::shuttle_delegation::{
 /// 16: [writable]          - SPL     : Owner source token account.
 /// 17: [writable]          - SPL     : Vault token account.
 ///
-/// Instruction Data: AsyncPrivateTransferToEncryptedDestinationArgs
+/// Instruction Data: AsyncDirectPrivateTransferArgs
 ///
 #[inline(never)]
-pub fn process_async_private_transfer_to_encrypted_destination(
+pub fn process_async_direct_private_transfer(
     accounts: &[AccountView],
     instruction_data: &[u8],
 ) -> ProgramResult {
-    let args = AsyncPrivateTransferToEncryptedDestinationArgs::decode(instruction_data)?;
+    let args = AsyncDirectPrivateTransferArgs::decode(instruction_data)?;
 
     let [
         payer_info, // force multi-line

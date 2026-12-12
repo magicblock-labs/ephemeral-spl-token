@@ -11,7 +11,7 @@ use ephemeral_spl_api::{
         SPONSORED_SHUTTLE_PRIVATE_TRANSFER_EXTRA_LAMPORTS,
     },
     instruction,
-    instructions::{CloseStashArgs, DepositAndQueueTransferArgs, AsyncPrivateTransferArgs},
+    instructions::{CloseStashArgs, DepositAndQueueTransferArgs, AsyncQueuedPrivateTransferArgs},
     state::{
         ephemeral_ata::EphemeralAta,
         load,
@@ -47,8 +47,8 @@ const MAX_DELAY_MS: u64 = 15_000;
 const SPLIT: u32 = 4;
 const TRANSFER_CHECKED_DISCRIMINATOR: u8 = 12;
 
-fn private_transfer_args(encrypted_data_suffix: Vec<u8>) -> AsyncPrivateTransferArgs {
-    AsyncPrivateTransferArgs {
+fn queued_private_transfer_args(encrypted_data_suffix: Vec<u8>) -> AsyncQueuedPrivateTransferArgs {
+    AsyncQueuedPrivateTransferArgs {
         shuttle_id: 9,
         amount: DEPOSIT_AMOUNT,
         exact_out: false,
@@ -61,13 +61,13 @@ fn private_transfer_args(encrypted_data_suffix: Vec<u8>) -> AsyncPrivateTransfer
 #[test]
 fn private_transfer_decodes_without_stash_close_tail() {
     let encrypted_suffix = vec![0xAA, 0xBB, 0xCC];
-    let args = private_transfer_args(encrypted_suffix.clone());
+    let args = queued_private_transfer_args(encrypted_suffix.clone());
 
     let instruction_data =
-        instruction::ESplInstruction::AsyncPrivateTransfer
+        instruction::ESplInstruction::AsyncQueuedPrivateTransfer
             .with_data(&args.encode().unwrap());
     let (decoded_args, remaining) =
-        AsyncPrivateTransferArgs::decode_prefix(&instruction_data[1..]).unwrap();
+        AsyncQueuedPrivateTransferArgs::decode_prefix(&instruction_data[1..]).unwrap();
     assert_eq!(decoded_args.encrypted_data_suffix(), encrypted_suffix.as_slice());
     assert!(Option::<CloseStashArgs>::decode(remaining).unwrap().is_none());
 }
@@ -75,7 +75,7 @@ fn private_transfer_decodes_without_stash_close_tail() {
 #[test]
 fn private_transfer_decodes_stash_close_tail_after_encrypted_suffix() {
     let encrypted_suffix = vec![0xAA, 0xBB, 0xCC];
-    let args = private_transfer_args(encrypted_suffix.clone());
+    let args = queued_private_transfer_args(encrypted_suffix.clone());
     let close_stash = CloseStashArgs {
         user: Address::new_from_array([0x11; 32]),
         stash_bump: 254,
@@ -84,11 +84,11 @@ fn private_transfer_decodes_stash_close_tail_after_encrypted_suffix() {
     let mut private_transfer_data = args.encode().unwrap();
     private_transfer_data.extend_from_slice(&close_stash.encode().unwrap());
     let instruction_data =
-        instruction::ESplInstruction::AsyncPrivateTransfer
+        instruction::ESplInstruction::AsyncQueuedPrivateTransfer
             .with_data(&private_transfer_data);
 
     let (decoded_args, remaining) =
-        AsyncPrivateTransferArgs::decode_prefix(&instruction_data[1..]).unwrap();
+        AsyncQueuedPrivateTransferArgs::decode_prefix(&instruction_data[1..]).unwrap();
     assert_eq!(decoded_args.encrypted_data_suffix(), encrypted_suffix.as_slice());
 
     let decoded_close_stash = Option::<CloseStashArgs>::decode(remaining).unwrap().unwrap();
@@ -102,16 +102,16 @@ fn read_header_unaligned(data: &[u8]) -> TransferQueueHeader {
 }
 
 #[tokio::test]
-async fn async_private_transfer_stores_third_action_exact_in() {
-    async_private_transfer_stores_third_action(false).await;
+async fn async_queued_private_transfer_stores_third_action_exact_in() {
+    async_queued_private_transfer_stores_third_action(false).await;
 }
 
 #[tokio::test]
-async fn async_private_transfer_stores_third_action_exact_out() {
-    async_private_transfer_stores_third_action(true).await;
+async fn async_queued_private_transfer_stores_third_action_exact_out() {
+    async_queued_private_transfer_stores_third_action(true).await;
 }
 
-async fn async_private_transfer_stores_third_action(exact_out: bool) {
+async fn async_queued_private_transfer_stores_third_action(exact_out: bool) {
     let owner = utils::test_keypair("async_private_transfer::owner");
     let owner_token = utils::test_keypair("async_private_transfer::owner_token");
 
@@ -235,7 +235,7 @@ async fn async_private_transfer_stores_third_action(exact_out: bool) {
     let delegation_record_pda = delegation_record_pda_from_delegated_account(&shuttle_eata);
     let delegation_metadata_pda = delegation_metadata_pda_from_delegated_account(&shuttle_eata);
 
-    let args = AsyncPrivateTransferArgs {
+    let args = AsyncQueuedPrivateTransferArgs {
         shuttle_id,
         amount: DEPOSIT_AMOUNT,
         exact_out,
@@ -287,7 +287,7 @@ async fn async_private_transfer_stores_third_action(exact_out: bool) {
             AccountMeta::new(vault_ata, false),
             AccountMeta::new(queue, false),
         ],
-        data: instruction::ESplInstruction::AsyncPrivateTransfer
+        data: instruction::ESplInstruction::AsyncQueuedPrivateTransfer
             .with(&args)
             .unwrap(),
     };

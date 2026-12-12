@@ -140,7 +140,7 @@ pub enum ESplInstruction {
     ///      Old Name: SetupAndDelegateShuttleEphemeralAtaWithMerge
     AsyncShuttleTransfer = 24,
 
-    /// 25 - AsyncPrivateTransfer:
+    /// 25 - AsyncQueuedPrivateTransfer:
     ///      same setup/deposit/delegate flow as instruction 24, but instead of using instruction 24's
     ///      merge-to-destination behavior, the first post-delegation action restores the owner's
     ///      source token account by merging the shuttle balance back there, then a third post-delegation
@@ -158,7 +158,7 @@ pub enum ESplInstruction {
     ///               (min_delay_ms:u64, max_delay_ms:u64, split:u32, client_ref_id?:u64)
     ///               Legacy payloads may still append flags before client_ref_id.
     ///      Old Name: DepositAndDelegateShuttleEphemeralAtaWithMergeAndPrivateTransfer
-    AsyncPrivateTransfer = 25,
+    AsyncQueuedPrivateTransfer = 25,
 
     /// 26 - AsyncShuttleWithdraw: initialize shuttle metadata/EATA/wallet ATA,
     ///      sponsor delegation from the global rent PDA, then schedule a post-delegation transfer
@@ -245,14 +245,14 @@ pub enum ESplInstruction {
     ///      Instruction data:
     ///      [0..32]  salt ([u8; 32])
     CloseLamportsPda = 33,
-    /// 34 - AsyncPrivateTransferToEncryptedDestination: start a private base-to-ephemeral
-    ///      transfer whose destination never appears in cleartext on base. Uses the same
-    ///      shuttle setup/deposit/delegation flow as instruction 24, then runs encrypted
-    ///      post-delegation actions on the ER to create the destination Magic ATA and sweep
-    ///      the shuttle balance into it before closing the shuttle.
-    ///      Instruction data: AsyncPrivateTransferToEncryptedDestinationArgs
+    /// 34 - AsyncDirectPrivateTransfer: start a private base-to-ephemeral transfer that
+    ///      bypasses the transfer queue used by instruction 25. After the shared shuttle
+    ///      setup/deposit/delegation flow, encrypted post-delegation actions create the
+    ///      destination Magic ATA and sweep the shuttle balance into it before closing the
+    ///      shuttle. The destination owner and ATA remain encrypted on base.
+    ///      Instruction data: AsyncDirectPrivateTransferArgs
     ///      Old Name: DepositAndDelegateShuttleWithMergeToEncryptedDestination
-    AsyncPrivateTransferToEncryptedDestination = 34,
+    AsyncDirectPrivateTransfer = 34,
 
     /// 35 - SweepShuttleBalanceToMagicAta: executes on the ER only, as the decrypted
     ///      post-delegation action of instruction 34. Creates the destination ATA as an
@@ -339,7 +339,7 @@ impl TryFrom<u8> for ESplInstruction {
             22 => Ok(Self::EnsureStealthPoolDelegated),
             23 => Ok(Self::InitializeRentPda),
             24 => Ok(Self::AsyncShuttleTransfer),
-            25 => Ok(Self::AsyncPrivateTransfer),
+            25 => Ok(Self::AsyncQueuedPrivateTransfer),
             26 => Ok(Self::AsyncShuttleWithdraw),
             27 => Ok(Self::AllocateTransferQueue),
             28 => Ok(Self::AsyncTransferQueueRefill),
@@ -347,7 +347,7 @@ impl TryFrom<u8> for ESplInstruction {
             30 => Ok(Self::ExecuteScheduledPrivateTransfer),
             32 => Ok(Self::RecoverAndCloseShuttleToOwner),
             33 => Ok(Self::CloseLamportsPda),
-            34 => Ok(Self::AsyncPrivateTransferToEncryptedDestination),
+            34 => Ok(Self::AsyncDirectPrivateTransfer),
             35 => Ok(Self::SweepShuttleBalanceToMagicAta),
             36 => Ok(Self::EnsureMagicAtaDestination),
             37 => Ok(Self::AsyncShuttleWithdrawWithFee),

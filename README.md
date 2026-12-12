@@ -41,9 +41,9 @@ types, a transaction-building HTTP API, and local integration tooling.
 - `14` `AsyncShuttleClose` — undelegate a shuttle and schedule close/refund handling.
 - `15` `SweepShuttleBalance` — transfer the entire shuttle wallet ATA balance into a destination token account.
 - `24` `AsyncShuttleTransfer` — set up, deposit into, and delegate a shuttle, then schedule merge and cleanup.
-- `25` `AsyncPrivateTransfer` — start a queue-backed private transfer that settles to the recipient later.
+- `25` `AsyncQueuedPrivateTransfer` — start a queue-backed private transfer that settles to the recipient later.
 - `26` `AsyncShuttleWithdraw` — delegate a shuttle, then schedule the owner-to-shuttle transfer and cleanup.
-- `34` `AsyncPrivateTransferToEncryptedDestination` — start a private transfer whose destination remains encrypted on base.
+- `34` `AsyncDirectPrivateTransfer` — deliver to an encrypted destination during post-delegation execution on the rollup, bypassing the transfer queue.
 - `35` `SweepShuttleBalanceToMagicAta` — create the destination Magic ATA and sweep the full shuttle balance into it.
 - `36` `EnsureMagicAtaDestination` — create a destination Magic ATA before a same-transaction SPL transfer.
 - `37` `AsyncShuttleWithdrawWithFee` — start the instruction 26 withdrawal with a relay fee routed to the transfer queue.

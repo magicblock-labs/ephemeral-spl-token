@@ -138,10 +138,10 @@ fn process_public_instruction(accounts: &[AccountView], instruction_data: &[u8])
 
             process_async_shuttle_transfer(accounts, data)
         }
-        ESplInstruction::AsyncPrivateTransfer => {
-            debug_log!("Instruction: AsyncPrivateTransfer");
+        ESplInstruction::AsyncQueuedPrivateTransfer => {
+            debug_log!("Instruction: AsyncQueuedPrivateTransfer");
 
-            process_async_private_transfer(accounts, data)
+            process_async_queued_private_transfer(accounts, data)
         }
         ESplInstruction::AsyncShuttleWithdraw => {
             debug_log!("Instruction: AsyncShuttleWithdraw");
@@ -228,10 +228,10 @@ fn process_public_instruction(accounts: &[AccountView], instruction_data: &[u8])
 
             process_close_lamports_pda(accounts, data)
         }
-        ESplInstruction::AsyncPrivateTransferToEncryptedDestination => {
-            debug_log!("Instruction: AsyncPrivateTransferToEncryptedDestination");
+        ESplInstruction::AsyncDirectPrivateTransfer => {
+            debug_log!("Instruction: AsyncDirectPrivateTransfer");
 
-            process_async_private_transfer_to_encrypted_destination(accounts, data)
+            process_async_direct_private_transfer(accounts, data)
         }
         ESplInstruction::SweepShuttleBalanceToMagicAta => {
             debug_log!("Instruction: SweepShuttleBalanceToMagicAta");

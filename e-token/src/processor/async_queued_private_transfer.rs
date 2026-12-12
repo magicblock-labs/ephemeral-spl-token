@@ -15,7 +15,7 @@ use ephemeral_rollups_pinocchio::{
 use ephemeral_spl_api::{
     consts, debug_log,
     instruction::ESplInstruction,
-    instructions::{CloseStashArgs, AsyncPrivateTransferArgs},
+    instructions::{CloseStashArgs, AsyncQueuedPrivateTransferArgs},
     require, require_eq_keys, require_n_accounts,
     state::{
         stash::StashPda,
@@ -74,12 +74,12 @@ pub(crate) const SCHEDULED_PT_ACCOUNTS: usize = SCHEDULED_PT_INNER_ACCOUNTS + 2;
 /// 17: [writable]          - SPL     : Vault token account.
 /// 18: [writable]          - PDA     : Transfer queue account.
 ///
-/// Instruction Data: AsyncPrivateTransferArgs,
+/// Instruction Data: AsyncQueuedPrivateTransferArgs,
 /// optionally followed by `[user(32) | stash_bump(1)]` for scheduled
 /// stash-close private transfers.
 ///
 #[inline(never)]
-pub fn process_async_private_transfer(accounts: &[AccountView], instruction_data: &[u8]) -> ProgramResult {
+pub fn process_async_queued_private_transfer(accounts: &[AccountView], instruction_data: &[u8]) -> ProgramResult {
     let [
         payer_info, // force multi-line
         rent_pda_info,
@@ -102,7 +102,7 @@ pub fn process_async_private_transfer(accounts: &[AccountView], instruction_data
         queue_info,
     ] = require_n_accounts!(accounts, 19);
 
-    let (args, remaining) = AsyncPrivateTransferArgs::decode_prefix(instruction_data)?;
+    let (args, remaining) = AsyncQueuedPrivateTransferArgs::decode_prefix(instruction_data)?;
 
     require!(args.amount() != 0, ProgramError::InvalidInstructionData);
 
