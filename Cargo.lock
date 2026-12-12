@@ -12298,8 +12298,9 @@ dependencies = [
 
 [[package]]
 name = "wheels"
-version = "0.1.0"
-source = "git+https://github.com/magicblock-labs/magicblock-wheels.git?rev=5c4f690288acb95f662734edc0853e7c0e2f9f1c#5c4f690288acb95f662734edc0853e7c0e2f9f1c"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d09d03643b0c3a9e3d23ca6e8b68d576983e034f773d41e7ea77dcf75dabca6"
 dependencies = [
  "bytemuck",
  "pinocchio 0.10.2",
@@ -12310,8 +12311,9 @@ dependencies = [
 
 [[package]]
 name = "wheels-macros"
-version = "0.1.0"
-source = "git+https://github.com/magicblock-labs/magicblock-wheels.git?rev=5c4f690288acb95f662734edc0853e7c0e2f9f1c#5c4f690288acb95f662734edc0853e7c0e2f9f1c"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4d01e8f5e9d061636ca5f7d55c8822be829aa0f7a318e9895fcb86b0cf680545"
 dependencies = [
  "proc-macro2",
  "quote",
