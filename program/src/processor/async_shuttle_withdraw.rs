@@ -4,10 +4,10 @@ use alloc::string::ToString;
 use dlp_api::compact::ClearText;
 use ephemeral_rollups_pinocchio::consts::MAGIC_PROGRAM_ID;
 use ephemeral_spl_interface::{
-    args::AsyncShuttleWithdrawArgs,
+    args::{AsyncShuttleWithdrawArgs, AsyncShuttleWithdrawWithFeeArgs},
     debug_log,
     error::EphemeralSplError,
-    require, require_eq_keys, require_n_accounts,
+    require, require_eq_keys,
     state::{
         ephemeral_ata::EphemeralAta,
         load,
@@ -72,8 +72,8 @@ struct AsyncShuttleWithdrawAccounts<'a> {
 /// 15: []                  - SPL     : Token program.
 /// 16: []                  - PDA     : Delegated transfer queue (`with_fee` only).
 ///
-/// Instruction Data: AsyncShuttleWithdrawArgs, then fee (u64 LE) when
-/// `with_fee`; the fee goes to the queue vault ATA in the same ER transaction.
+/// Instruction Data: AsyncShuttleWithdrawArgs (ix 26) or AsyncShuttleWithdrawWithFeeArgs (ix 37).
+/// The fee goes to the queue vault ATA in the same ER transaction.
 ///
 #[inline(never)]
 pub fn process_async_shuttle_withdraw(
@@ -81,18 +81,6 @@ pub fn process_async_shuttle_withdraw(
     instruction_data: &[u8],
     with_fee: bool,
 ) -> ProgramResult {
-    let (accounts, fee_accounts) = accounts.split_at(accounts.len().min(16));
-    let (instruction_data, fee) = match (with_fee, fee_accounts) {
-        (false, []) => (instruction_data, None),
-        (true, [queue_info]) => {
-            let (data, fee) = instruction_data
-                .split_last_chunk::<8>()
-                .ok_or(ProgramError::InvalidInstructionData)?;
-            (data, Some((u64::from_le_bytes(*fee), queue_info)))
-        }
-        (true, []) => return Err(ProgramError::NotEnoughAccountKeys),
-        _ => return Err(EphemeralSplError::TooManyAccountKeys.into()),
-    };
     let [
         payer_info, // force multi-line
         rent_pda_info,
@@ -110,12 +98,36 @@ pub fn process_async_shuttle_withdraw(
         owner_token_info,
         mint_info,
         token_program_info,
-    ] = require_n_accounts!(accounts, 16);
+        fee_accounts @ ..,
+    ] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
 
-    let args = AsyncShuttleWithdrawArgs::decode(instruction_data)?;
+    let (shuttle_id, amount, validator, fee) = match (with_fee, fee_accounts) {
+        (false, []) => {
+            let args = AsyncShuttleWithdrawArgs::decode(instruction_data)?;
+            (args.shuttle_id(), args.amount(), args.validator().copied(), None)
+        }
+        (true, [queue_info]) => {
+            // A missing fee word historically returns InvalidInstructionData before layout decoding.
+            require!(
+                instruction_data.len() >= core::mem::size_of::<u64>(),
+                ProgramError::InvalidInstructionData
+            );
+            let args = AsyncShuttleWithdrawWithFeeArgs::decode(instruction_data)?;
+            (
+                args.shuttle_id(),
+                args.amount(),
+                args.validator().copied(),
+                Some((args.fee(), queue_info)),
+            )
+        }
+        (true, []) => return Err(ProgramError::NotEnoughAccountKeys),
+        _ => return Err(EphemeralSplError::TooManyAccountKeys.into()),
+    };
     let fee = match fee {
         Some((fee, queue_info)) => {
-            require!(fee > 0 && fee < args.amount(), ProgramError::InvalidArgument);
+            require!(fee > 0 && fee < amount, ProgramError::InvalidArgument);
             require!(
                 queue_info.owned_by(&ephemeral_spl_interface::program::DELEGATION_PROGRAM_ID),
                 ProgramError::InvalidAccountOwner
@@ -130,7 +142,7 @@ pub fn process_async_shuttle_withdraw(
         }
         None => None,
     };
-    let shuttled_amount = args.amount() - fee.map_or(0, |(fee, _)| fee);
+    let shuttled_amount = amount - fee.map_or(0, |(fee, _)| fee);
 
     let accounts = AsyncShuttleWithdrawAccounts {
         payer_info,
@@ -159,7 +171,7 @@ pub fn process_async_shuttle_withdraw(
         accounts.mint_info,
         accounts.token_program_info,
         accounts.system_program,
-        args.shuttle_id(),
+        shuttle_id,
         0,
     )?;
 
@@ -218,7 +230,7 @@ pub fn process_async_shuttle_withdraw(
             accounts.owner_token_info.address(),
             accounts.token_program_info.address(),
             ShuttleClose::SponsoredWithdrawal {
-                validator: args.validator(),
+                validator: validator.as_ref(),
             },
         ),
         close_magic_ata_source_action(&accounts),
@@ -239,9 +251,9 @@ pub fn process_async_shuttle_withdraw(
         accounts.delegation_metadata,
         accounts.system_program,
         AsyncShuttleCommonArgs {
-            shuttle_id: args.shuttle_id(),
+            shuttle_id,
             total_amount: shuttled_amount,
-            validator: args.validator(),
+            validator: validator.as_ref(),
         },
         &prepared.mint,
         shuttle_eata.bump,

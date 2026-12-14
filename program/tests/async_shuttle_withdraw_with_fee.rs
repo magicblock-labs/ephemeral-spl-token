@@ -350,6 +350,8 @@ async fn withdraw_without_fee_keeps_instruction_26_actions() {
 #[tokio::test]
 async fn withdraw_with_fee_rejects_invalid_requests() {
     let mut fx = Fixture::new("withdraw_with_fee_rejects_invalid_requests").await;
+    let mut truncated_fee = fx.withdraw_ix(Some(FEE));
+    truncated_fee.data.truncate(1 + 7); // discriminator plus less than one fee word
     let mut missing_fee = fx.withdraw_ix(Some(FEE));
     missing_fee.data.truncate(missing_fee.data.len() - 8);
     let mut undelegated_queue = fx.withdraw_ix(Some(FEE));
@@ -365,6 +367,7 @@ async fn withdraw_with_fee_rejects_invalid_requests() {
     let too_many_accounts = InstructionError::Custom(EphemeralSplError::TooManyAccountKeys as u32);
 
     let cases = [
+        (truncated_fee, InstructionError::InvalidInstructionData),
         (missing_queue, InstructionError::NotEnoughAccountKeys),
         (extra_account, too_many_accounts.clone()),
         (extra_account_without_fee, too_many_accounts),

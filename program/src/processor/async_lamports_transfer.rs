@@ -3,7 +3,10 @@ use ephemeral_rollups_pinocchio::{
     consts::{DELEGATION_PROGRAM_ID, MAGIC_CONTEXT_ID, MAGIC_PROGRAM_ID},
     types::DelegateConfig,
 };
-use ephemeral_spl_interface::{args::AsyncLamportsTransferArgs, require, require_eq_keys, require_n_accounts};
+use ephemeral_spl_interface::{
+    args::{AsyncLamportsTransferArgs, UndelegateLamportsPdaArgs},
+    require, require_eq_keys, require_n_accounts,
+};
 use pinocchio::{
     cpi::{Seed, Signer},
     error::ProgramError,
@@ -145,7 +148,7 @@ pub fn process_async_lamports_transfer(accounts: &[AccountView], instruction_dat
             lamports_pda_info,
             destination_info,
             args.salt(),
-        ),
+        )?,
     ];
 
     delegate_account_with_actions_from_sponsor(
@@ -196,10 +199,10 @@ fn undelegate_lamports_pda_action(
     lamports_pda_info: &AccountView,
     destination_info: &AccountView,
     salt: &[u8; 32],
-) -> Instruction {
-    let data = ESplInternalInstruction::UndelegateLamportsPda.with_data(salt);
+) -> Result<Instruction, ProgramError> {
+    let data = ESplInternalInstruction::UndelegateLamportsPda.with(&UndelegateLamportsPdaArgs { salt: *salt })?;
 
-    Instruction {
+    Ok(Instruction {
         program_id: crate::ID,
         accounts: alloc::vec![
             AccountMeta::new_readonly(*payer_info.address(), true),
@@ -210,7 +213,7 @@ fn undelegate_lamports_pda_action(
             AccountMeta::new_readonly(Pubkey::from(MAGIC_PROGRAM_ID.to_bytes()), false),
         ],
         data,
-    }
+    })
 }
 
 fn read_destination_validator(

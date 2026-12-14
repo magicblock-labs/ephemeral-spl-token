@@ -1,10 +1,10 @@
-use ephemeral_spl_interface::require_n_accounts;
+use ephemeral_spl_interface::{args::RefundOnFailureArgs, require_n_accounts};
 use pinocchio::{AccountView, ProgramResult};
 use wheels::layout::Decodable as _;
 
 use crate::processor::internal::{
     callbacks::MagicResponseView,
-    refund::{schedule_refund_on_failure, RefundOnFailureAccounts, RefundOnFailureArgs},
+    refund::{schedule_refund_on_failure, RefundOnFailureAccounts},
 };
 
 ///
@@ -35,13 +35,13 @@ pub fn process_refund_on_failure_callback(accounts: &[AccountView], instruction_
     )?;
 
     let response = MagicResponseView::deserialize(instruction_data)?;
-    let args = RefundOnFailureArgs::decode(response.data)?;
+    let args = RefundOnFailureArgs::decode(response.data())?;
 
-    if response.ok {
+    if response.ok() {
         #[cfg(feature = "logging")]
         {
             use alloc::string::ToString;
-            if let Some(signature) = response.signature {
+            if let Some(signature) = response.signature() {
                 pinocchio_log::log!(
                     "Amount refunded: {}, signature: {}",
                     args.amount(),
@@ -56,7 +56,7 @@ pub fn process_refund_on_failure_callback(accounts: &[AccountView], instruction_
     #[cfg(feature = "logging")]
     {
         use alloc::string::ToString;
-        if let Some(signature) = response.signature {
+        if let Some(signature) = response.signature() {
             pinocchio_log::log!(
                 "Failed to refund: {}, retries_left: {}, signature: {}",
                 args.amount(),

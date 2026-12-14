@@ -2,6 +2,7 @@ use core::mem::size_of;
 
 use ephemeral_rollups_pinocchio::pda::ephemeral_balance_pda_from_payer;
 use ephemeral_spl_interface::{
+    args::MarkTransferQueueRefillPendingArgs,
     require, require_eq_keys, require_n_accounts,
     state::transfer_queue_refill::{TransferQueueRefillState, QUEUE_REFILL_STATE_SEED},
 };
@@ -13,6 +14,7 @@ use pinocchio::{
 };
 use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
 use solana_address::Address;
+use wheels::layout::Decodable as _;
 
 use crate::processor::internal::{
     rent_pda::{RENT_PDA_BUMP, RENT_PDA_SEED},
@@ -44,7 +46,8 @@ pub fn process_mark_transfer_queue_refill_pending(accounts: &[AccountView], inst
         escrow_signer,
     ] = require_n_accounts!(accounts, 6);
 
-    let escrow_index = parse_escrow_index(instruction_data)?;
+    let args = MarkTransferQueueRefillPendingArgs::decode(instruction_data)
+        .map_err(|_| ProgramError::InvalidInstructionData)?;
 
     require_eq_keys!(
         system_program_info.address(),
@@ -54,7 +57,7 @@ pub fn process_mark_transfer_queue_refill_pending(accounts: &[AccountView], inst
     require_eq_keys!(source_program.address(), &crate::ID, ProgramError::IncorrectAuthority);
     require!(escrow_signer.is_signer(), ProgramError::MissingRequiredSignature);
 
-    let expected_escrow = ephemeral_balance_pda_from_payer(escrow_authority.address(), escrow_index);
+    let expected_escrow = ephemeral_balance_pda_from_payer(escrow_authority.address(), args.escrow_index());
     require_eq_keys!(&expected_escrow, escrow_signer.address(), ProgramError::InvalidSeeds);
 
     validate_queue_account(escrow_authority)?;
@@ -65,13 +68,6 @@ pub fn process_mark_transfer_queue_refill_pending(accounts: &[AccountView], inst
         escrow_authority.address(),
         refill_state_bump,
     )
-}
-
-#[inline(always)]
-fn parse_escrow_index(instruction_data: &[u8]) -> Result<u8, ProgramError> {
-    require!(instruction_data.len() == 1, ProgramError::InvalidInstructionData);
-
-    Ok(instruction_data[0])
 }
 
 fn ensure_queue_refill_state_exists(
