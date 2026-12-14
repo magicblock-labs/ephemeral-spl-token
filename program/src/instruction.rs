@@ -46,6 +46,12 @@ pub(crate) enum ESplInternalInstruction {
     /// 209 - RefundOnFailureCallback: callback that schedules refund action on failure of `ExecuteReadyQueuedTransfer`
     ///       failures of `RefundOnFailureCallback` itself are handled recursively until success
     RefundOnFailureCallback = 209,
+
+    /// Delegate the operator-funded shuttle close payer to its validator.
+    DelegateShuttleFeePayer = 210,
+
+    /// ER close authorized by a sponsored base-chain withdrawal.
+    SponsoredWithdrawClose = 211,
 }
 
 impl ESplInternalInstruction {
@@ -98,6 +104,8 @@ impl TryFrom<u8> for ESplInternalInstruction {
             207 => Ok(Self::MarkTransferQueueRefillPending),
             208 => Ok(Self::ExecuteTransferCallback),
             209 => Ok(Self::RefundOnFailureCallback),
+            210 => Ok(Self::DelegateShuttleFeePayer),
+            211 => Ok(Self::SponsoredWithdrawClose),
             _ => Err(()),
         }
     }

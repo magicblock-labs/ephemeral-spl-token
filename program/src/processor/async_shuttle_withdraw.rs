@@ -4,9 +4,9 @@ use alloc::string::ToString;
 use dlp_api::compact::ClearText;
 use ephemeral_rollups_pinocchio::consts::MAGIC_PROGRAM_ID;
 use ephemeral_spl_interface::{
+    args::AsyncShuttleWithdrawArgs,
     debug_log,
     error::EphemeralSplError,
-    args::AsyncShuttleWithdrawArgs,
     require, require_eq_keys, require_n_accounts,
     state::{
         ephemeral_ata::EphemeralAta,
@@ -209,15 +209,18 @@ pub fn process_async_shuttle_withdraw(
             shuttled_amount,
             decimals,
         ),
-        build_async_shuttle_close_instruction(
-            accounts.payer_info.address(),
-            accounts.rent_pda_info.address(),
-            accounts.shuttle_info.address(),
-            accounts.shuttle_eata_info.address(),
-            accounts.shuttle_wallet_ata_info.address(),
-            accounts.owner_token_info.address(),
-            accounts.token_program_info.address(),
-            None,
+        crate::processor::shuttle_fee::authorize_close(
+            build_async_shuttle_close_instruction(
+                accounts.payer_info.address(),
+                accounts.rent_pda_info.address(),
+                accounts.shuttle_info.address(),
+                accounts.shuttle_eata_info.address(),
+                accounts.shuttle_wallet_ata_info.address(),
+                accounts.owner_token_info.address(),
+                accounts.token_program_info.address(),
+                None,
+            ),
+            args.validator(),
         ),
         close_magic_ata_source_action(&accounts),
     ]);

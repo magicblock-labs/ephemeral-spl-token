@@ -1,3 +1,4 @@
+pub(crate) mod shuttle_fee;
 pub(crate) mod allocate_transfer_queue;
 pub(crate) mod close_ephemeral_ata;
 pub(crate) mod close_lamports_pda;

@@ -10,9 +10,12 @@ use spl_token_interface::ID as SPL_TOKEN_PROGRAM_ID;
 
 use crate::{
     instruction::ESplInternalInstruction,
-    processor::internal::{
-        get_associated_token_address, read_token_account, shuttle_delegation::DEFAULT_ESCROW_INDEX,
-        unwrap_pda::NATIVE_MINT, validate_token_account,
+    processor::{
+        internal::{
+            get_associated_token_address, read_token_account, shuttle_delegation::DEFAULT_ESCROW_INDEX,
+            unwrap_pda::NATIVE_MINT, validate_token_account,
+        },
+        shuttle_fee::SponsoredClose,
     },
 };
 
@@ -45,7 +48,11 @@ struct CloseStashForward {
 /// `[user(32) | stash_bump(1)]` for the stash close path. In that path the
 /// executor is the stash PDA and account 1 is the rent sink.
 ///
-pub fn process_async_shuttle_close(accounts: &[AccountView], instruction_data: &[u8]) -> ProgramResult {
+pub(crate) fn process_async_shuttle_close(
+    accounts: &[AccountView],
+    instruction_data: &[u8],
+    fee: Option<SponsoredClose<'_>>,
+) -> ProgramResult {
     let head_accounts = match accounts.len() {
         9 | 11 => &accounts[..9],
         _ => return Err(ProgramError::NotEnoughAccountKeys),
@@ -142,6 +149,7 @@ pub fn process_async_shuttle_close(accounts: &[AccountView], instruction_data: &
         close_stash.as_ref(),
         &shuttle.owner,
         deliver_native,
+        fee,
     )
 }
 
@@ -180,6 +188,7 @@ fn schedule_shuttle_close_after_undelegate(
     close_stash: Option<&CloseStashForward>,
     owner: &Address,
     deliver_native: bool,
+    fee: Option<SponsoredClose<'_>>,
 ) -> ProgramResult {
     let (vault_info, _) = Address::find_program_address(&[mint.as_ref()], &crate::ID);
     let vault_token_info = get_associated_token_address(&vault_info, mint, token_program_info.address());
@@ -244,10 +253,24 @@ fn schedule_shuttle_close_after_undelegate(
     let committed_accounts = [shuttle_wallet_ata_info.clone()];
     let mut intent_bundle_data = [0u8; INTENT_BUNDLE_DATA_BUF_SIZE];
 
-    MagicIntentBundleBuilder::new(executor.clone(), magic_context.clone(), magic_program.clone())
+    let payer = fee.as_ref().map_or(executor, |fee| fee.payer);
+    let mut bundle = MagicIntentBundleBuilder::new(payer.clone(), magic_context.clone(), magic_program.clone());
+    if let Some(fee) = &fee {
+        bundle = bundle.magic_fee_vault(fee.vault.clone());
+    }
+    let bundle = bundle
         .commit_and_undelegate(&committed_accounts)
         .add_post_undelegate_actions(&close_handler)
-        .build_and_invoke(&mut intent_bundle_data)
+        .fold();
+    if let Some(fee) = fee {
+        bundle.build_and_invoke_signed(
+            &mut intent_bundle_data,
+            &[pinocchio::cpi::Signer::from(&fee.signer_seeds())],
+        )?;
+        fee.check_rent_reserve()
+    } else {
+        bundle.build_and_invoke(&mut intent_bundle_data)
+    }
 }
 
 #[inline(always)]
