@@ -37,6 +37,10 @@ pub enum AsyncShuttleCloseArgs<'a> {
 
 impl<'a> AsyncShuttleCloseArgs<'a> {
     /// The payload length selects the close format after the instruction discriminator.
+    #[deny(
+        unreachable_patterns,
+        reason = "each payload length must select exactly one close format"
+    )]
     pub fn decode(data: &'a [u8]) -> Result<Self, DataLayoutError> {
         match data.len() {
             0 => Ok(Self::Plain),
