@@ -4,9 +4,9 @@ use ephemeral_rollups_pinocchio::pda::{
     delegation_record_pda_from_delegated_account,
 };
 use ephemeral_spl_interface::{
+    args::AsyncLamportsTransferArgs,
     consts::SPONSORED_LAMPORTS_TRANSFER_SETUP_LAMPORTS,
     instruction::{self, ESplInstruction},
-    args::AsyncLamportsTransferArgs,
     ID as PROGRAM,
 };
 use solana_account::Account;
@@ -17,7 +17,6 @@ use solana_pubkey::Pubkey;
 use solana_signer::Signer;
 use solana_system_interface::instruction::transfer;
 use solana_transaction::{InstructionError, Transaction, TransactionError};
-use wheels::layout::Encodable as _;
 
 use crate::utils::TestInternalInstruction;
 
