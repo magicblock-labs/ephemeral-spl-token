@@ -37,6 +37,8 @@ pub enum AsyncShuttleCloseArgs<'a> {
 
 impl<'a> AsyncShuttleCloseArgs<'a> {
     /// The payload length selects the close format after the instruction discriminator.
+    // If two layouts share a DATA_LEN, the first match arm would decode both.
+    // Treat the unreachable arm as a build error to catch that collision.
     #[deny(
         unreachable_patterns,
         reason = "each payload length must select exactly one close format"
