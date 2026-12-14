@@ -10,12 +10,9 @@ use spl_token_interface::ID as SPL_TOKEN_PROGRAM_ID;
 
 use crate::{
     instruction::ESplInternalInstruction,
-    processor::{
-        internal::{
-            get_associated_token_address, read_token_account, shuttle_delegation::DEFAULT_ESCROW_INDEX,
-            unwrap_pda::NATIVE_MINT, validate_token_account,
-        },
-        shuttle_fee::SponsoredClose,
+    processor::internal::{
+        get_associated_token_address, read_token_account, shuttle_delegation::DEFAULT_ESCROW_INDEX,
+        shuttle_fee::SponsoredClose, unwrap_pda::NATIVE_MINT, validate_token_account,
     },
 };
 

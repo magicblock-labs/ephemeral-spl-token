@@ -271,7 +271,7 @@ fn process_internal_instruction(accounts: &[AccountView], instruction_data: &[u8
 
             process_transfer_queue_tick(accounts, data)
         }
-        ESplInternalInstruction::DelegateShuttleFeePayer => shuttle_fee::delegate(accounts, data),
+        ESplInternalInstruction::DelegateShuttleFeePayer => process_delegate_shuttle_fee_payer(accounts, data),
         ESplInternalInstruction::TransferLamportsPda => {
             debug_log!("Instruction: TransferLamportsPda");
 

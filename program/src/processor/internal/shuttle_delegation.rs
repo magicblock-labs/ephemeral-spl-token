@@ -32,9 +32,9 @@ use solana_pubkey::Pubkey;
 use crate::processor::internal::{
     ephemeral_ata::initialize_shuttle_with_sponsor,
     rent_pda::{RENT_PDA, RENT_PDA_BUMP, RENT_PDA_SEED},
+    shuttle_fee,
     token_vault::transfer_to_vault_for_mint,
 };
-use crate::processor::shuttle_fee;
 
 pub(crate) const DEFAULT_ESCROW_INDEX: u8 = u8::MAX;
 
