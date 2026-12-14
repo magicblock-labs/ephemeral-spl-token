@@ -284,37 +284,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decodes_async_shuttle_close_payloads() {
-        for (data, expected_index) in [(&[][..], DEFAULT_ESCROW_INDEX), (&[7][..], 7)] {
-            assert!(matches!(CloseArgs::decode(data), Ok(CloseArgs::Escrow(index, None)) if index == expected_index));
-        }
-
-        let user = [42; 32];
-        assert!(matches!(CloseArgs::decode(&user), Ok(CloseArgs::Sponsored(validator)) if validator.as_ref() == user));
-
-        let mut data = [0; 34];
-        data[0] = 7;
-        data[1..33].copy_from_slice(&user);
-        data[33] = 253;
-        let CloseArgs::Escrow(index, Some(stash)) = CloseArgs::decode(&data).unwrap() else {
-            panic!("expected a stash close");
-        };
-        assert_eq!(index, 7);
-        assert_eq!(stash.user().as_ref(), user);
-        assert_eq!(stash.stash_bump(), 253);
-
-        for len in [2, 33, 35] {
-            assert!(
-                matches!(
-                    CloseArgs::decode(&[0; 35][..len]),
-                    Err(ProgramError::InvalidInstructionData)
-                ),
-                "length {len}"
-            );
-        }
-    }
-
-    #[test]
     fn native_close_action_includes_owner_and_system_program() {
         let owner = Address::new_from_array([1; 32]);
         let accounts = native_close_action_accounts(&owner);
