@@ -1,6 +1,6 @@
 use ephemeral_rollups_pinocchio::intent_bundle::{ActionArgs, CallHandler, MagicIntentBundleBuilder, ShortAccountMeta};
 use ephemeral_spl_interface::{
-    args::{CloseStashArgs, CloseStashArgsView},
+    args::AsyncShuttleCloseArgs,
     require, require_eq_keys, require_n_accounts,
     state::{load_initialized, shuttle_ephemeral_ata::ShuttleMetadata},
 };
@@ -8,7 +8,6 @@ use pinocchio::{error::ProgramError, AccountView, ProgramResult};
 use pinocchio_system::ID as SYSTEM_PROGRAM_ID;
 use solana_address::{address_eq, Address};
 use spl_token_interface::ID as SPL_TOKEN_PROGRAM_ID;
-use wheels::layout::Decodable as _;
 
 use crate::{
     instruction::ESplInternalInstruction,
@@ -60,15 +59,17 @@ pub(crate) fn process_async_shuttle_close(accounts: &[AccountView], instruction_
         magic_program,
     ] = require_n_accounts!(head_accounts, 9);
 
-    let (escrow_index, close_stash, fee) = match CloseArgs::decode(instruction_data)? {
-        CloseArgs::Escrow(index, stash) => (index, stash, None),
-        CloseArgs::Sponsored(validator) => (
-            DEFAULT_ESCROW_INDEX,
-            None,
-            Some(SponsoredClose::parse(accounts, validator)?),
-        ),
+    let args = AsyncShuttleCloseArgs::decode(instruction_data).map_err(|_| ProgramError::InvalidInstructionData)?;
+    let (escrow_index, indexed_stash, fee) = match args {
+        AsyncShuttleCloseArgs::Plain => (DEFAULT_ESCROW_INDEX, None, None),
+        AsyncShuttleCloseArgs::Indexed(args) => (args.escrow_index(), None, None),
+        AsyncShuttleCloseArgs::Sponsored(args) => {
+            let fee = SponsoredClose::parse(accounts, *args.validator())?;
+            (DEFAULT_ESCROW_INDEX, None, Some(fee))
+        }
+        AsyncShuttleCloseArgs::Stash(args) => (args.escrow_index(), Some(args.bytes()), None),
     };
-    if close_stash.is_some() && accounts.len() == 11 {
+    if indexed_stash.is_some() && accounts.len() == 11 {
         require_eq_keys!(accounts[9].address(), executor.address(), ProgramError::InvalidSeeds);
         require_eq_keys!(
             accounts[10].address(),
@@ -143,29 +144,11 @@ pub(crate) fn process_async_shuttle_close(accounts: &[AccountView], instruction_
         magic_context,
         magic_program,
         escrow_index,
-        close_stash,
+        indexed_stash.unwrap_or(core::slice::from_ref(&escrow_index)),
         &shuttle.owner,
         deliver_native,
         fee,
     )
-}
-
-enum CloseArgs<'a> {
-    Escrow(u8, Option<CloseStashArgsView<'a>>),
-    Sponsored(Address),
-}
-
-impl<'a> CloseArgs<'a> {
-    fn decode(data: &'a [u8]) -> Result<Self, ProgramError> {
-        if let Ok(validator) = Address::try_from(data) {
-            return Ok(Self::Sponsored(validator));
-        }
-        let Some((&escrow_index, tail)) = data.split_first() else {
-            return Ok(Self::Escrow(DEFAULT_ESCROW_INDEX, None));
-        };
-        let stash = Option::<CloseStashArgs>::decode(tail).map_err(|_| ProgramError::InvalidInstructionData)?;
-        Ok(Self::Escrow(escrow_index, stash))
-    }
 }
 
 #[inline(never)]
@@ -182,17 +165,14 @@ fn schedule_shuttle_close_after_undelegate(
     magic_context: &AccountView,
     magic_program: &AccountView,
     escrow_index: u8,
-    close_stash: Option<CloseStashArgsView<'_>>,
+    settlement_args: &[u8],
     owner: &Address,
     deliver_native: bool,
     fee: Option<SponsoredClose<'_>>,
 ) -> ProgramResult {
     let (vault_info, _) = Address::find_program_address(&[mint.as_ref()], &crate::ID);
     let vault_token_info = get_associated_token_address(&vault_info, mint, token_program_info.address());
-    let mut close_handler_data = ESplInternalInstruction::SettleAndCloseShuttleIntent.with_data(&[escrow_index]);
-    if let Some(stash) = close_stash {
-        close_handler_data.extend_from_slice(stash.bytes());
-    }
+    let close_handler_data = ESplInternalInstruction::SettleAndCloseShuttleIntent.with_data(settlement_args);
     let mut close_handler_accounts = alloc::vec![
         ShortAccountMeta {
             pubkey: *rent_reimbursement.address(),
