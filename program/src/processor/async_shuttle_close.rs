@@ -1,5 +1,6 @@
 use ephemeral_rollups_pinocchio::intent_bundle::{ActionArgs, CallHandler, MagicIntentBundleBuilder, ShortAccountMeta};
 use ephemeral_spl_interface::{
+    args::{CloseStashArgs, CloseStashArgsView},
     require, require_eq_keys, require_n_accounts,
     state::{load_initialized, shuttle_ephemeral_ata::ShuttleMetadata},
 };
@@ -7,6 +8,7 @@ use pinocchio::{error::ProgramError, AccountView, ProgramResult};
 use pinocchio_system::ID as SYSTEM_PROGRAM_ID;
 use solana_address::{address_eq, Address};
 use spl_token_interface::ID as SPL_TOKEN_PROGRAM_ID;
+use wheels::layout::Decodable as _;
 
 use crate::{
     instruction::ESplInternalInstruction,
@@ -19,12 +21,6 @@ use crate::{
 const INTENT_BUNDLE_DATA_BUF_SIZE: usize = 1536;
 const CLOSE_SHUTTLE_ATA_COMPUTE_UNITS: u32 = 100_000;
 const CLOSE_SHUTTLE_ATA_NATIVE_COMPUTE_UNITS: u32 = 140_000;
-const CLOSE_STASH_DATA_LEN: usize = 33;
-
-struct CloseStashForward {
-    user: [u8; 32],
-    stash_bump: u8,
-}
 
 ///
 /// Executes on:
@@ -64,14 +60,15 @@ pub(crate) fn process_async_shuttle_close(accounts: &[AccountView], instruction_
         magic_program,
     ] = require_n_accounts!(head_accounts, 9);
 
-    let (escrow_index, close_stash_seeds, fee) = if let Ok(validator) = Address::try_from(instruction_data) {
-        let fee = SponsoredClose::parse(accounts, validator)?;
-        (DEFAULT_ESCROW_INDEX, None, Some(fee))
-    } else {
-        let (escrow_index, stash) = parse_instruction_data(instruction_data)?;
-        (escrow_index, stash, None)
+    let (escrow_index, close_stash, fee) = match CloseArgs::decode(instruction_data)? {
+        CloseArgs::Escrow(index, stash) => (index, stash, None),
+        CloseArgs::Sponsored(validator) => (
+            DEFAULT_ESCROW_INDEX,
+            None,
+            Some(SponsoredClose::parse(accounts, validator)?),
+        ),
     };
-    if close_stash_seeds.is_some() && accounts.len() == 11 {
+    if close_stash.is_some() && accounts.len() == 11 {
         require_eq_keys!(accounts[9].address(), executor.address(), ProgramError::InvalidSeeds);
         require_eq_keys!(
             accounts[10].address(),
@@ -79,7 +76,6 @@ pub(crate) fn process_async_shuttle_close(accounts: &[AccountView], instruction_
             ProgramError::InvalidSeeds
         );
     }
-    let close_stash = close_stash_seeds.map(|(user, stash_bump)| CloseStashForward { user, stash_bump });
 
     // TODO (snawaz):  unauthorized third-party cleanup/cancellation is possible.
     //
@@ -147,29 +143,29 @@ pub(crate) fn process_async_shuttle_close(accounts: &[AccountView], instruction_
         magic_context,
         magic_program,
         escrow_index,
-        close_stash.as_ref(),
+        close_stash,
         &shuttle.owner,
         deliver_native,
         fee,
     )
 }
 
-#[inline(always)]
-fn parse_instruction_data(instruction_data: &[u8]) -> Result<(u8, Option<([u8; 32], u8)>), ProgramError> {
-    let (escrow_index, tail) = match instruction_data.split_first() {
-        None => (DEFAULT_ESCROW_INDEX, &[][..]),
-        Some((first, rest)) => (*first, rest),
-    };
-    let close_stash = match tail.len() {
-        0 => None,
-        n if n == CLOSE_STASH_DATA_LEN => {
-            let mut user = [0u8; 32];
-            user.copy_from_slice(&tail[0..32]);
-            Some((user, tail[32]))
+enum CloseArgs<'a> {
+    Escrow(u8, Option<CloseStashArgsView<'a>>),
+    Sponsored(Address),
+}
+
+impl<'a> CloseArgs<'a> {
+    fn decode(data: &'a [u8]) -> Result<Self, ProgramError> {
+        if let Ok(validator) = Address::try_from(data) {
+            return Ok(Self::Sponsored(validator));
         }
-        _ => return Err(ProgramError::InvalidInstructionData),
-    };
-    Ok((escrow_index, close_stash))
+        let Some((&escrow_index, tail)) = data.split_first() else {
+            return Ok(Self::Escrow(DEFAULT_ESCROW_INDEX, None));
+        };
+        let stash = Option::<CloseStashArgs>::decode(tail).map_err(|_| ProgramError::InvalidInstructionData)?;
+        Ok(Self::Escrow(escrow_index, stash))
+    }
 }
 
 #[inline(never)]
@@ -186,7 +182,7 @@ fn schedule_shuttle_close_after_undelegate(
     magic_context: &AccountView,
     magic_program: &AccountView,
     escrow_index: u8,
-    close_stash: Option<&CloseStashForward>,
+    close_stash: Option<CloseStashArgsView<'_>>,
     owner: &Address,
     deliver_native: bool,
     fee: Option<SponsoredClose<'_>>,
@@ -194,9 +190,8 @@ fn schedule_shuttle_close_after_undelegate(
     let (vault_info, _) = Address::find_program_address(&[mint.as_ref()], &crate::ID);
     let vault_token_info = get_associated_token_address(&vault_info, mint, token_program_info.address());
     let mut close_handler_data = ESplInternalInstruction::SettleAndCloseShuttleIntent.with_data(&[escrow_index]);
-    if let Some(close) = close_stash {
-        close_handler_data.extend_from_slice(&close.user);
-        close_handler_data.push(close.stash_bump);
+    if let Some(stash) = close_stash {
+        close_handler_data.extend_from_slice(stash.bytes());
     }
     let mut close_handler_accounts = alloc::vec![
         ShortAccountMeta {
@@ -287,6 +282,37 @@ fn native_close_action_accounts(owner: &Address) -> [ShortAccountMeta; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_async_shuttle_close_payloads() {
+        for (data, expected_index) in [(&[][..], DEFAULT_ESCROW_INDEX), (&[7][..], 7)] {
+            assert!(matches!(CloseArgs::decode(data), Ok(CloseArgs::Escrow(index, None)) if index == expected_index));
+        }
+
+        let user = [42; 32];
+        assert!(matches!(CloseArgs::decode(&user), Ok(CloseArgs::Sponsored(validator)) if validator.as_ref() == user));
+
+        let mut data = [0; 34];
+        data[0] = 7;
+        data[1..33].copy_from_slice(&user);
+        data[33] = 253;
+        let CloseArgs::Escrow(index, Some(stash)) = CloseArgs::decode(&data).unwrap() else {
+            panic!("expected a stash close");
+        };
+        assert_eq!(index, 7);
+        assert_eq!(stash.user().as_ref(), user);
+        assert_eq!(stash.stash_bump(), 253);
+
+        for len in [2, 33, 35] {
+            assert!(
+                matches!(
+                    CloseArgs::decode(&[0; 35][..len]),
+                    Err(ProgramError::InvalidInstructionData)
+                ),
+                "length {len}"
+            );
+        }
+    }
 
     #[test]
     fn native_close_action_includes_owner_and_system_program() {
