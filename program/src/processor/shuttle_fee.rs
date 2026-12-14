@@ -11,13 +11,12 @@ use pinocchio::{
     sysvars::{rent::Rent, Sysvar},
     AccountView, Address, ProgramResult,
 };
-use solana_instruction::{AccountMeta, Instruction};
 
 use crate::processor::internal::rent_pda::RENT_PDA;
 
 const FEE_PAYER_SEED: &[u8] = b"shuttle-close-fee";
 
-fn fee_payer(validator: &Address) -> (Address, u8) {
+pub(super) fn fee_payer(validator: &Address) -> (Address, u8) {
     Address::find_program_address(&[FEE_PAYER_SEED, validator.as_ref()], &crate::ID)
 }
 
@@ -59,19 +58,6 @@ pub(crate) fn delegate(accounts: &[AccountView], data: &[u8]) -> ProgramResult {
             ..DelegateConfig::default()
         })
         .invoke_with_any_validator()
-}
-
-/// Only generated withdrawals carry the rent PDA's signature through DLP.
-pub(crate) fn authorize_close(mut close: Instruction, validator: Option<&Address>) -> Instruction {
-    let default_validator = Address::new_from_array(dlp_api::consts::DEFAULT_VALIDATOR_IDENTITY.to_bytes());
-    let validator = validator.unwrap_or(&default_validator);
-    close.accounts[1].is_signer = true;
-    close.accounts.push(AccountMeta::new(fee_payer(validator).0, false));
-    close
-        .accounts
-        .push(AccountMeta::new(magic_fee_vault_pda_from_validator(validator), false));
-    close.data.extend_from_slice(validator.as_ref());
-    close
 }
 
 pub(crate) struct SponsoredClose<'a> {

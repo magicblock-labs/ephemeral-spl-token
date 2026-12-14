@@ -27,7 +27,7 @@ use crate::processor::internal::{
     get_associated_token_address, read_mint_decimals,
     shuttle_delegation::{
         build_async_shuttle_close_instruction, delegate_sponsored_shuttle_with_post_actions,
-        prepare_sponsored_shuttle_delegation, AsyncShuttleCommonArgs,
+        prepare_sponsored_shuttle_delegation, AsyncShuttleCommonArgs, ShuttleClose,
     },
     validate_token_account,
 };
@@ -209,18 +209,17 @@ pub fn process_async_shuttle_withdraw(
             shuttled_amount,
             decimals,
         ),
-        crate::processor::shuttle_fee::authorize_close(
-            build_async_shuttle_close_instruction(
-                accounts.payer_info.address(),
-                accounts.rent_pda_info.address(),
-                accounts.shuttle_info.address(),
-                accounts.shuttle_eata_info.address(),
-                accounts.shuttle_wallet_ata_info.address(),
-                accounts.owner_token_info.address(),
-                accounts.token_program_info.address(),
-                None,
-            ),
-            args.validator(),
+        build_async_shuttle_close_instruction(
+            accounts.payer_info.address(),
+            accounts.rent_pda_info.address(),
+            accounts.shuttle_info.address(),
+            accounts.shuttle_eata_info.address(),
+            accounts.shuttle_wallet_ata_info.address(),
+            accounts.owner_token_info.address(),
+            accounts.token_program_info.address(),
+            ShuttleClose::SponsoredWithdrawal {
+                validator: args.validator(),
+            },
         ),
         close_magic_ata_source_action(&accounts),
     ]);
