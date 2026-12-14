@@ -62,6 +62,7 @@ completion points.
 | :-- | :-- |
 | Public instruction discriminators | [Instruction enum](../interface/src/instruction.rs) |
 | Argument layouts | [Argument types](../interface/src/args) |
+| Bincode wire format for Magic callbacks | [`MagicResponse` Wheels layout](src/processor/internal/callbacks.rs) |
 | Account layouts and PDA derivation | [State types](../interface/src/state) |
 | Instruction routing and execution | [Dispatcher](src/instruction.rs) and [processors](src/processor) |
 
