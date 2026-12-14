@@ -254,16 +254,12 @@ fn schedule_shuttle_close_after_undelegate(
     let mut intent_bundle_data = [0u8; INTENT_BUNDLE_DATA_BUF_SIZE];
 
     let payer = fee.as_ref().map_or(executor, |fee| fee.payer);
-    let mut bundle = MagicIntentBundleBuilder::new(payer.clone(), magic_context.clone(), magic_program.clone());
-    if let Some(fee) = &fee {
-        bundle = bundle.magic_fee_vault(fee.vault.clone());
-    }
-    let bundle = bundle
+    let bundle = MagicIntentBundleBuilder::new(payer.clone(), magic_context.clone(), magic_program.clone())
         .commit_and_undelegate(&committed_accounts)
         .add_post_undelegate_actions(&close_handler)
         .fold();
-    if let Some(fee) = fee {
-        bundle.build_and_invoke_signed(
+    if let Some(fee) = &fee {
+        bundle.magic_fee_vault(fee.vault.clone()).build_and_invoke_signed(
             &mut intent_bundle_data,
             &[pinocchio::cpi::Signer::from(&fee.signer_seeds())],
         )?;
