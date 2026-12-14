@@ -18,16 +18,6 @@ pub struct IndexedStashCloseArgs {
     pub stash_bump: u8,
 }
 
-/// A queued transfer carries the stash user and bump without the close escrow index.
-#[variable_offset_layout(buffer_offset = any)]
-#[derive(Clone, Copy)]
-pub struct CloseStashArgs {
-    pub user: Address,
-    pub stash_bump: u8,
-}
-
-static_assertions::const_assert_eq!(CloseStashArgs::DATA_LEN, 33);
-
 pub enum AsyncShuttleCloseArgs<'a> {
     Plain,
     Indexed(IndexedCloseArgsView<'a>),
