@@ -54,7 +54,6 @@ pub enum TestInternalInstruction {
     MarkTransferQueueRefillPending = 207,
     ExecuteTransferCallback = 208,
     RefundOnFailureCallback = 209,
-    SponsoredWithdrawClose = 211,
 }
 
 impl TestInternalInstruction {

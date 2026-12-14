@@ -13,7 +13,7 @@ use pinocchio::{
 };
 use solana_instruction::{AccountMeta, Instruction};
 
-use crate::{instruction::ESplInternalInstruction, processor::internal::rent_pda::RENT_PDA};
+use crate::processor::internal::rent_pda::RENT_PDA;
 
 const FEE_PAYER_SEED: &[u8] = b"shuttle-close-fee";
 
@@ -70,7 +70,7 @@ pub(crate) fn authorize_close(mut close: Instruction, validator: Option<&Address
     close
         .accounts
         .push(AccountMeta::new(magic_fee_vault_pda_from_validator(validator), false));
-    close.data = ESplInternalInstruction::SponsoredWithdrawClose.with_data(validator.as_ref());
+    close.data.extend_from_slice(validator.as_ref());
     close
 }
 
@@ -82,7 +82,7 @@ pub(crate) struct SponsoredClose<'a> {
 }
 
 impl<'a> SponsoredClose<'a> {
-    pub fn parse(accounts: &'a [AccountView], data: &[u8]) -> Result<(&'a [AccountView], Self), ProgramError> {
+    pub(crate) fn parse(accounts: &'a [AccountView], validator: Address) -> Result<Self, ProgramError> {
         let [_, rent, _, _, _, _, _, context, magic, payer, vault] = accounts else {
             return Err(ProgramError::NotEnoughAccountKeys);
         };
@@ -90,7 +90,6 @@ impl<'a> SponsoredClose<'a> {
         require!(rent.is_signer(), ProgramError::MissingRequiredSignature);
         require_eq_keys!(magic.address(), &MAGIC_PROGRAM_ID, ProgramError::IncorrectProgramId);
         require_eq_keys!(context.address(), &MAGIC_CONTEXT_ID, ProgramError::InvalidArgument);
-        let validator = Address::new_from_array(data.try_into().map_err(|_| ProgramError::InvalidInstructionData)?);
         let (expected, bump) = fee_payer(&validator);
         require_eq_keys!(payer.address(), &expected, ProgramError::InvalidSeeds);
         require!(payer.owned_by(&crate::ID), ProgramError::InvalidAccountOwner);
@@ -103,15 +102,12 @@ impl<'a> SponsoredClose<'a> {
             payer.is_writable() && vault.is_writable(),
             ProgramError::InvalidArgument
         );
-        Ok((
-            &accounts[..9],
-            Self {
-                payer,
-                vault,
-                validator,
-                bump: [bump],
-            },
-        ))
+        Ok(Self {
+            payer,
+            vault,
+            validator,
+            bump: [bump],
+        })
     }
 
     /// Roll back the schedule and debit together if the close would consume rent.

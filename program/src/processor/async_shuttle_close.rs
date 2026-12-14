@@ -47,12 +47,10 @@ struct CloseStashForward {
 /// Instruction Data: optional escrow_index (u8), optionally followed by
 /// `[user(32) | stash_bump(1)]` for the stash close path. In that path the
 /// executor is the stash PDA and account 1 is the rent sink.
+/// A 32-byte validator key selects a sponsored close using the default escrow index.
+/// Account 1 must then sign as the rent PDA, and accounts 9 and 10 supply the fee payer and vault.
 ///
-pub(crate) fn process_async_shuttle_close(
-    accounts: &[AccountView],
-    instruction_data: &[u8],
-    fee: Option<SponsoredClose<'_>>,
-) -> ProgramResult {
+pub(crate) fn process_async_shuttle_close(accounts: &[AccountView], instruction_data: &[u8]) -> ProgramResult {
     let head_accounts = match accounts.len() {
         9 | 11 => &accounts[..9],
         _ => return Err(ProgramError::NotEnoughAccountKeys),
@@ -69,7 +67,13 @@ pub(crate) fn process_async_shuttle_close(
         magic_program,
     ] = require_n_accounts!(head_accounts, 9);
 
-    let (escrow_index, close_stash_seeds) = parse_instruction_data(instruction_data)?;
+    let (escrow_index, close_stash_seeds, fee) = if let Ok(validator) = Address::try_from(instruction_data) {
+        let fee = SponsoredClose::parse(accounts, validator)?;
+        (DEFAULT_ESCROW_INDEX, None, Some(fee))
+    } else {
+        let (escrow_index, stash) = parse_instruction_data(instruction_data)?;
+        (escrow_index, stash, None)
+    };
     if close_stash_seeds.is_some() && accounts.len() == 11 {
         require_eq_keys!(accounts[9].address(), executor.address(), ProgramError::InvalidSeeds);
         require_eq_keys!(

@@ -49,9 +49,6 @@ pub(crate) enum ESplInternalInstruction {
 
     /// Delegate the operator-funded shuttle close payer to its validator.
     DelegateShuttleFeePayer = 210,
-
-    /// ER close authorized by a sponsored base-chain withdrawal.
-    SponsoredWithdrawClose = 211,
 }
 
 impl ESplInternalInstruction {
@@ -105,7 +102,6 @@ impl TryFrom<u8> for ESplInternalInstruction {
             208 => Ok(Self::ExecuteTransferCallback),
             209 => Ok(Self::RefundOnFailureCallback),
             210 => Ok(Self::DelegateShuttleFeePayer),
-            211 => Ok(Self::SponsoredWithdrawClose),
             _ => Err(()),
         }
     }

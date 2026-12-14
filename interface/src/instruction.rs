@@ -71,6 +71,7 @@ pub enum ESplInstruction {
 
     /// 14 - AsyncShuttleClose: revoke delegation on a shuttle ATA
     ///      and schedule settlement/close using an owner-owned destination token account.
+    ///      Sponsored withdrawals supply the 32-byte validator key and use the default escrow index.
     ///      Old Name: UndelegateAndCloseShuttleToOwner
     AsyncShuttleClose = 14,
 

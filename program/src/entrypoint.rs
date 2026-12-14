@@ -156,7 +156,7 @@ fn process_public_instruction(accounts: &[AccountView], instruction_data: &[u8])
         ESplInstruction::AsyncShuttleClose => {
             debug_log!("Instruction: AsyncShuttleClose");
 
-            process_async_shuttle_close(accounts, data, None)
+            process_async_shuttle_close(accounts, data)
         }
         ESplInstruction::SweepShuttleBalance => {
             debug_log!("Instruction: SweepShuttleBalance");
@@ -272,10 +272,6 @@ fn process_internal_instruction(accounts: &[AccountView], instruction_data: &[u8
             process_transfer_queue_tick(accounts, data)
         }
         ESplInternalInstruction::DelegateShuttleFeePayer => shuttle_fee::delegate(accounts, data),
-        ESplInternalInstruction::SponsoredWithdrawClose => {
-            let (close_accounts, fee) = shuttle_fee::SponsoredClose::parse(accounts, data)?;
-            process_async_shuttle_close(close_accounts, &[], Some(fee))
-        }
         ESplInternalInstruction::TransferLamportsPda => {
             debug_log!("Instruction: TransferLamportsPda");
 
