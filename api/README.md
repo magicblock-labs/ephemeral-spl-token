@@ -61,6 +61,7 @@ Important behavior:
 - `cluster=mainnet-private` uses `BASE_RPC_URL` and `EPHEMERAL_TEE_RPC_URL`
 - `cluster=devnet-private` uses `BASE_DEVNET_RPC_URL` and `EPHEMERAL_DEVNET_TEE_RPC_URL`
 - any other valid `cluster` value is treated as a custom RPC URL and used only for the base RPC, while the configured ephemeral RPC is kept
+- when `cluster` is omitted, the request runs on the rollup that already holds its account (see [Cluster routing](#cluster-routing))
 - the API fetches the recent blockhash itself
 - if `fromBalance` is `"base"`, the blockhash is fetched from the base RPC
 - if `fromBalance` is `"ephemeral"`, the blockhash is fetched from the ephemeral RPC
@@ -481,16 +482,48 @@ http://127.0.0.1:6274
 
 - Public keys are base58 strings
 - `cluster` is optional:
-  - omit it or use `mainnet` to use `BASE_RPC_URL` and `EPHEMERAL_RPC_URL`
+  - use `mainnet` to use `BASE_RPC_URL` and `EPHEMERAL_RPC_URL`
   - use `devnet` to use `BASE_DEVNET_RPC_URL` and `EPHEMERAL_DEVNET_RPC_URL`
   - use `mainnet-private` to use `BASE_RPC_URL` and `EPHEMERAL_TEE_RPC_URL`
   - use `devnet-private` to use `BASE_DEVNET_RPC_URL` and `EPHEMERAL_DEVNET_TEE_RPC_URL`
   - use any other valid http(s) URL to override only the base RPC and keep the configured ephemeral RPC
-- auth (`/v1/spl/challenge`, `/v1/spl/login`) and bearer-token-gated reads require a `-private` cluster; keep the whole flow on the same cluster because tokens are scoped per validator
+  - omit it to let the API pick the rollup that already holds the request's account (see [Cluster routing](#cluster-routing))
+- auth (`/v1/spl/challenge`, `/v1/spl/login`) requires a `-private` cluster; tokens are scoped per validator, so a balance held by a private rollup can only be read with a token from its `-private` login
 - amount encoding depends on the route:
   - deposit, withdraw, and transfer: integer JSON values with minimum `1`, for example `1` or `1000000`
 - do not send UI-decimal token strings like `"1.5"`
 - blockhash is not part of the request
+
+### Cluster routing
+
+A token balance lives on one validator at a time: the one its eATA is delegated to. Building a request for another validator fails, so when `cluster` is omitted the API runs the request where its account already is:
+
+1. on the rollup of the request's `validator`, when it names one
+2. else on the rollup of the validator the account is delegated to on the base layer
+3. else on the rollup where the account's Magic ATA holds tokens
+4. else on the default cluster (`CLUSTER`, which is `mainnet` unless configured otherwise)
+
+The choice is between the public and the private ephemeral RPC of the default network, so it needs both configured at distinct endpoints (`EPHEMERAL_RPC_URL` and `EPHEMERAL_TEE_RPC_URL` on mainnet; URLs that differ only in form, such as a trailing slash, are the same endpoint). The TEE validator belongs to the private rollup and every other validator to the public one; an account delegated to a validator of another region is not served and fails as it did before. With a single rollup configured, nothing is looked up and the default cluster is used.
+
+Step 3 is best-effort. A private rollup only shows a Magic ATA to a bearer token entitled to read it, so send the owner's token with the request (`deposit` accepts one for this purpose), and a rollup that cannot be read counts as empty: the request then takes the default cluster, as it did before routing.
+
+The account each request follows:
+
+| Request | Account |
+| --- | --- |
+| `deposit`, `withdraw`, `private-balance` | the owner's balance |
+| `transfer` from `ephemeral` | the sender's balance |
+| private `transfer` from `base` to `ephemeral` | the recipient's balance |
+| private `transfer` from `base` to `base` | the stealth pool when `to` is one, by handle or by address, then the sender's balance |
+| `stealth-pool` update | the stealth pool |
+| `transaction/send` to `ephemeral` | the rollup that issued the transaction's blockhash |
+
+Notes:
+
+- a named `cluster` pins the request to it: nothing is looked up, and a request for accounts delegated to another validator fails as it always did
+- the response says where the transaction was built: `validator`, plus `sendRpcEndpoint` when it must be sent to an ephemeral RPC. `POST /v1/transaction/send` without `cluster` finds that rollup by the transaction's blockhash, and sends the transaction nowhere unless exactly one rollup recognizes it. A rollup that cannot be reached counts as not recognizing it, so an outage of one does not block sends to the other
+- auth is not routed. `challenge` and `login` use the named cluster, or the default one, and a private rollup only honours the tokens it issued: to read a balance it holds, log in with its `-private` cluster
+- a bearer token never goes to a rollup the API knows to be public: the public URL of a network whose TEE it reaches at another endpoint. That holds however the request gets there (its cluster, a `sendRpcEndpoint` from either network, a custom base RPC, or the endpoint an undelegation resolves to). The public rollup does not authenticate, so the API does not forward the token to it and reports `confirmationRequiresAuthToken: false` for a transaction sent there
 
 ## Response Contract
 
@@ -525,7 +558,7 @@ The expected client flow is:
 
 ### `POST /v1/transaction/send`
 
-Submits a signed serialized transaction to the base or ephemeral RPC selected by `sendTo`.
+Submits a signed serialized transaction to the base or ephemeral RPC selected by `sendTo`. An ephemeral transaction sent without `cluster` and `sendRpcEndpoint` goes to the rollup it was built for, and is rejected unless exactly one rollup recognizes its blockhash (see [Cluster routing](#cluster-routing)).
 The response includes `confirmationRpcEndpoint`; when `confirmationRequiresAuthToken` is `true`, use the same bearer token for client-side confirmation instead of logging or storing a tokenized URL.
 
 Example:
@@ -562,7 +595,7 @@ curl -X POST http://127.0.0.1:8787/v1/spl/deposit \
 
 Notes:
 
-- if `cluster` is omitted, the API uses `mainnet`
+- if `cluster` is omitted, the API deposits on the rollup that already holds the owner's balance, and on `mainnet` for a new owner (see [Cluster routing](#cluster-routing))
 - if `mint` is omitted, the API uses Solana USDC on mainnet: `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v`; on devnet it uses devnet USDC: `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU`
 - `amount` is an integer JSON value with minimum `1`, not a string
 - if `validator` is omitted, the API resolves it from the selected ephemeral RPC via `getIdentity`
@@ -585,7 +618,7 @@ Relevant fields:
 
 ### `POST /v1/spl/withdraw`
 
-Withdraws SPL tokens from an ephemeral rollup back to Solana. The base-chain transaction is unsigned or partially signed by the sponsor when `gasless: true`. `amount` is an integer JSON value with minimum `1`. If `cluster` is omitted, the API uses `mainnet`.
+Withdraws SPL tokens from an ephemeral rollup back to Solana. The base-chain transaction is unsigned or partially signed by the sponsor when `gasless: true`. `amount` is an integer JSON value with minimum `1`. If `cluster` is omitted, the API withdraws from the rollup that holds the owner's balance (see [Cluster routing](#cluster-routing)).
 
 Example:
 
@@ -633,7 +666,7 @@ With `"gasless": true, "feeBalance": "ephemeral"`, a withdrawal needs no SOL, to
 
 ### `POST /v1/spl/transfer`
 
-Builds an unsigned transfer transaction using `transferSpl(...)`. `amount` is an integer JSON value with minimum `1`. If `cluster` is omitted, the API uses `mainnet`.
+Builds an unsigned transfer transaction using `transferSpl(...)`. `amount` is an integer JSON value with minimum `1`. If `cluster` is omitted, the API builds the transfer for the rollup that holds the balance it moves (see [Cluster routing](#cluster-routing)).
 
 The API automatically decides:
 
@@ -814,7 +847,7 @@ Response shape:
 
 ### `GET /v1/spl/private-balance`
 
-Returns the owner private balance from the ephemeral RPC only when the owner's eATA is delegated to the selected ephemeral RPC. Returns `0` when the eATA is undelegated and an error when it is delegated to another validator. If `cluster` is omitted, the API uses `mainnet`.
+Returns the owner private balance from the ephemeral RPC only when the owner's eATA is delegated to the selected ephemeral RPC. Returns `0` when the eATA is undelegated and an error when it is delegated to another validator. If `cluster` is omitted, the API reads the rollup that holds the balance (see [Cluster routing](#cluster-routing)) and reports it in `delegation`.
 
 Example:
 

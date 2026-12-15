@@ -160,6 +160,7 @@ export const depositRoute = createRoute({
   description: "Deposit SPL tokens from Solana into an ephemeral rollup. Optional gasless sponsorship charges the relay fee from the owner's existing base-chain token balance.",
   request: {
     body: jsonContentRequired(depositRequestSchema, "Deposit request"),
+    headers: optionalAuthTokenSchema,
   },
   responses: {
     200: jsonContent(transactionResponseSchema, "Unsigned or partially signed serialized transaction", depositResponseExample),

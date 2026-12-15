@@ -7764,4 +7764,843 @@ describe("app", () => {
     expect(privateJson.location).toBe("ephemeral");
     expect(privateJson.balance).toBe("9");
   });
+
+  describe("delegation routing", () => {
+    const PUBLIC_ROLLUP = "https://public.routing.rpc.test";
+    const PRIVATE_ROLLUP = "https://private.routing.rpc.test";
+    const routingEnv = {
+      ...env,
+      EPHEMERAL_RPC_URL: PUBLIC_ROLLUP,
+      EPHEMERAL_TEE_RPC_URL: PRIVATE_ROLLUP,
+      EPHEMERAL_DEVNET_TEE_RPC_URL: "https://private.devnet.routing.rpc.test",
+    };
+    const privateByDefaultEnv = { ...routingEnv, CLUSTER: "mainnet-private" as const };
+    const publicValidator = Keypair.generate().publicKey;
+    const teeValidator = new PublicKey("MTEWGuqxUpYZGFJQcp8tLN7x5v9BSeoFHYWQQ3n3xzo");
+    const mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+    const sender = Keypair.generate().publicKey.toBase58();
+    const recipient = Keypair.generate().publicKey.toBase58();
+    const BASE_BLOCKHASH = "So11111111111111111111111111111111111111112";
+    const PUBLIC_ROLLUP_BLOCKHASH = "SysvarRent111111111111111111111111111111111";
+    const PRIVATE_ROLLUP_BLOCKHASH = "SysvarC1ock11111111111111111111111111111111";
+    const SHARED_BLOCKHASH = "SysvarS1otHashes111111111111111111111111111";
+
+    type Accounts = Record<string, AccountInfo<Buffer>>;
+    type RoutedConnection = Connection & { _rpcEndpoint: string };
+
+    const eataOf = (owner: string) => deriveEphemeralAta(new PublicKey(owner), new PublicKey(mint))[0];
+    const ataOf = (owner: string) => deriveAssociatedTokenAddress(mint, owner);
+    const recordOf = (account: PublicKey) => delegationRecordPdaFromDelegatedAccount(account).toBase58();
+
+    /** A delegation record as the base layer stores it: the validator, then the program that delegated. */
+    function createDelegationRecord(validator: PublicKey, ownerProgram = EPHEMERAL_SPL_TOKEN_PROGRAM_ID) {
+      const record = createDelegationAccountInfo(validator);
+      record.data = Buffer.concat([record.data, ownerProgram.toBuffer(), Buffer.alloc(24)]);
+      return record;
+    }
+
+    /**
+     * The chain as the API sees it: which accounts the base layer records as
+     * delegated (to a validator, by the token program unless said otherwise),
+     * and which accounts exist inside each rollup. The private rollup may
+     * instead refuse to be read.
+     */
+    function mockChain(chain: {
+      delegations?: Array<[account: PublicKey, validator: PublicKey, ownerProgram?: PublicKey]>;
+      base?: Accounts;
+      publicRollup?: Accounts;
+      privateRollup?: Accounts | Error;
+    } = {}) {
+      const records = new Map(
+        (chain.delegations ?? []).map(([account, validator, ownerProgram]) => [
+          recordOf(account),
+          createDelegationRecord(validator, ownerProgram),
+        ]),
+      );
+      const rollupReads: string[] = [];
+      const blockhashReads: string[] = [];
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async input =>
+        createIdentityResponse(
+          (String(input).startsWith(PRIVATE_ROLLUP) ? teeValidator : publicValidator).toBase58(),
+        ));
+      const delegationReads = vi
+        .spyOn(Connection.prototype, "getMultipleAccountsInfo")
+        .mockImplementation(async function getMultipleAccountsInfo(this: RoutedConnection, addresses) {
+          expect(this._rpcEndpoint).toBe(routingEnv.BASE_RPC_URL);
+          return addresses.map(address => records.get(address.toBase58()) ?? null);
+        });
+      vi.spyOn(Connection.prototype, "getAccountInfo").mockImplementation(
+        async function getAccountInfo(this: RoutedConnection, address) {
+          const key = address.toBase58();
+
+          if (this._rpcEndpoint.startsWith(PUBLIC_ROLLUP)) {
+            rollupReads.push(this._rpcEndpoint);
+            return chain.publicRollup?.[key] ?? null;
+          }
+
+          if (this._rpcEndpoint.startsWith(PRIVATE_ROLLUP)) {
+            rollupReads.push(this._rpcEndpoint);
+
+            if (chain.privateRollup instanceof Error) {
+              throw chain.privateRollup;
+            }
+
+            return chain.privateRollup?.[key] ?? null;
+          }
+
+          return key === mint
+            ? createMintAccountInfo(TOKEN_PROGRAM_ID)
+            : records.get(key) ?? chain.base?.[key] ?? null;
+        },
+      );
+      vi.spyOn(Connection.prototype, "getLatestBlockhash").mockImplementation(
+        async function getLatestBlockhash(this: RoutedConnection) {
+          blockhashReads.push(this._rpcEndpoint);
+          return {
+            blockhash: this._rpcEndpoint.startsWith(PRIVATE_ROLLUP)
+              ? PRIVATE_ROLLUP_BLOCKHASH
+              : this._rpcEndpoint.startsWith(PUBLIC_ROLLUP)
+                ? PUBLIC_ROLLUP_BLOCKHASH
+                : BASE_BLOCKHASH,
+            lastValidBlockHeight: 123,
+          };
+        },
+      );
+
+      return { delegationReads, rollupReads, blockhashReads };
+    }
+
+    function post(
+      path: string,
+      body: Record<string, unknown>,
+      bindings: Record<string, unknown> = routingEnv,
+      authToken?: string,
+    ) {
+      return app.request(
+        path,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(authToken ? { authorization: `Bearer ${authToken}` } : {}),
+          },
+          body: JSON.stringify(body),
+        },
+        bindings,
+      );
+    }
+
+    async function validatorOf(response: Response) {
+      expect(response.status, await response.clone().text()).toBe(200);
+      return ((await response.json()) as TransactionResponse).validator;
+    }
+
+    const privateBaseTransfer = {
+      from: sender,
+      to: recipient,
+      mint,
+      amount: 1_000_000,
+      visibility: "private",
+      fromBalance: "base",
+      toBalance: "base",
+      legacy: true,
+    };
+
+    it("deposits on the rollup the owner's eATA is delegated to", async () => {
+      const { delegationReads } = mockChain({ delegations: [[eataOf(sender), teeValidator]] });
+
+      const response = await post("/v1/spl/deposit", { owner: sender, mint, amount: 1 });
+
+      expect(await validatorOf(response)).toBe(teeValidator.toBase58());
+      expect(delegationReads).toHaveBeenCalledOnce();
+      expect(delegationReads.mock.calls[0]![0].map(address => address.toBase58())).toEqual([
+        recordOf(eataOf(sender)),
+      ]);
+    });
+
+    it.each([
+      { bindings: routingEnv, expected: publicValidator },
+      { bindings: privateByDefaultEnv, expected: teeValidator },
+    ])("sends an account that lives nowhere to the default cluster $bindings.CLUSTER", async ({ bindings, expected }) => {
+      mockChain();
+
+      const response = await post("/v1/spl/deposit", { owner: sender, mint, amount: 1 }, bindings);
+
+      expect(await validatorOf(response)).toBe(expected.toBase58());
+    });
+
+    it("keeps an account on the public rollup when the default cluster is private", async () => {
+      mockChain({ delegations: [[eataOf(sender), publicValidator]] });
+
+      const response = await post("/v1/spl/deposit", { owner: sender, mint, amount: 1 }, privateByDefaultEnv);
+
+      expect(await validatorOf(response)).toBe(publicValidator.toBase58());
+    });
+
+    it("leaves a request alone when it names its cluster", async () => {
+      const { delegationReads } = mockChain({ delegations: [[eataOf(sender), teeValidator]] });
+
+      const deposit = await post("/v1/spl/deposit", { owner: sender, mint, amount: 1, cluster: "mainnet" });
+
+      expect(await validatorOf(deposit)).toBe(publicValidator.toBase58());
+      expect(delegationReads).not.toHaveBeenCalled();
+
+      const transfer = await post("/v1/spl/transfer", { ...privateBaseTransfer, cluster: "mainnet" });
+
+      expect(transfer.status).toBe(400);
+      expect(await transfer.json()).toMatchObject({ error: { code: "EATA_VALIDATOR_MISMATCH" } });
+    });
+
+    it("reads nothing extra when the worker runs a single rollup", async () => {
+      const { delegationReads } = mockChain({ delegations: [[eataOf(sender), teeValidator]] });
+
+      for (const singleRollupEnv of [
+        { ...env, EPHEMERAL_RPC_URL: PUBLIC_ROLLUP },
+        { ...env, EPHEMERAL_RPC_URL: PUBLIC_ROLLUP, EPHEMERAL_TEE_RPC_URL: PUBLIC_ROLLUP },
+      ]) {
+        const response = await post("/v1/spl/deposit", { owner: sender, mint, amount: 1 }, singleRollupEnv);
+
+        expect(await validatorOf(response)).toBe(publicValidator.toBase58());
+      }
+
+      expect(delegationReads).not.toHaveBeenCalled();
+    });
+
+    it("follows a named validator to its rollup without reading delegations", async () => {
+      const { delegationReads } = mockChain({ delegations: [[eataOf(sender), publicValidator]] });
+
+      const response = await post(
+        "/v1/spl/transfer",
+        {
+          from: sender,
+          to: recipient,
+          mint,
+          amount: 1,
+          visibility: "public",
+          fromBalance: "ephemeral",
+          toBalance: "ephemeral",
+          validator: teeValidator.toBase58(),
+        },
+        routingEnv,
+        `${sender}.tee-token`,
+      );
+
+      expect(response.status, await response.clone().text()).toBe(200);
+      expect(await response.json()).toMatchObject({
+        sendRpcEndpoint: PRIVATE_ROLLUP,
+        validator: teeValidator.toBase58(),
+      });
+      expect(delegationReads).not.toHaveBeenCalled();
+    });
+
+    it("builds an ephemeral transfer on the sender's rollup", async () => {
+      const { blockhashReads } = mockChain({ delegations: [[eataOf(sender), teeValidator]] });
+
+      const response = await post(
+        "/v1/spl/transfer",
+        {
+          from: sender,
+          to: recipient,
+          mint,
+          amount: 1,
+          visibility: "public",
+          fromBalance: "ephemeral",
+          toBalance: "ephemeral",
+        },
+        routingEnv,
+        `${sender}.tee-token`,
+      );
+
+      expect(response.status, await response.clone().text()).toBe(200);
+      expect(await response.json()).toMatchObject({
+        sendTo: "ephemeral",
+        sendRpcEndpoint: PRIVATE_ROLLUP,
+        recentBlockhash: PRIVATE_ROLLUP_BLOCKHASH,
+      });
+      expect(blockhashReads).toEqual([`${PRIVATE_ROLLUP}/?token=tee-token`]);
+    });
+
+    it("delivers a private base-to-ephemeral transfer on the recipient's rollup", async () => {
+      const { delegationReads } = mockChain({
+        delegations: [
+          [eataOf(sender), publicValidator],
+          [eataOf(recipient), teeValidator],
+        ],
+      });
+
+      const response = await post("/v1/spl/transfer", { ...privateBaseTransfer, toBalance: "ephemeral" });
+
+      expect(await validatorOf(response)).toBe(teeValidator.toBase58());
+      expect(delegationReads.mock.calls[0]![0].map(address => address.toBase58())).toEqual([
+        recordOf(eataOf(recipient)),
+      ]);
+    });
+
+    it("runs a private base-to-base transfer on the sender's rollup", async () => {
+      mockChain({ delegations: [[eataOf(sender), teeValidator]] });
+
+      const response = await post("/v1/spl/transfer", privateBaseTransfer);
+
+      expect(await validatorOf(response)).toBe(teeValidator.toBase58());
+    });
+
+    it.each([
+      { name: "handle", to: stealthHandle },
+      { name: "address", to: stealthPool },
+    ])("runs a stealth transfer on the rollup holding the pool named by $name", async ({ to }) => {
+      const pool = new PublicKey(stealthPool);
+      const base = { [stealthPool]: createStealthPoolAccountInfo() };
+      mockChain({ base, delegations: [[pool, teeValidator]] });
+
+      const followed = await post("/v1/spl/transfer", { ...privateBaseTransfer, to });
+
+      expect(await validatorOf(followed)).toBe(teeValidator.toBase58());
+
+      vi.restoreAllMocks();
+      mockChain({
+        base,
+        delegations: [
+          [pool, teeValidator],
+          [eataOf(sender), publicValidator],
+        ],
+      });
+
+      const conflicting = await post("/v1/spl/transfer", { ...privateBaseTransfer, to });
+
+      expect(conflicting.status).toBe(400);
+      expect(await conflicting.json()).toMatchObject({
+        error: {
+          code: "EATA_VALIDATOR_MISMATCH",
+          details: {
+            accounts: [{
+              role: "source",
+              currentValidator: publicValidator.toBase58(),
+              selectedValidator: teeValidator.toBase58(),
+            }],
+          },
+        },
+      });
+    });
+
+    it("does not follow a recipient that another program delegated", async () => {
+      mockChain({
+        delegations: [
+          [new PublicKey(recipient), teeValidator, SystemProgram.programId],
+          [eataOf(sender), publicValidator],
+        ],
+      });
+
+      const response = await post("/v1/spl/transfer", privateBaseTransfer, privateByDefaultEnv);
+
+      expect(await validatorOf(response)).toBe(publicValidator.toBase58());
+    });
+
+    it("follows a funded Magic ATA when nothing is delegated", async () => {
+      mockChain({ publicRollup: { [ataOf(sender)]: createMagicAtaAccountInfo(5n) } });
+
+      const funded = await post("/v1/spl/withdraw", { owner: sender, mint, amount: 1 }, privateByDefaultEnv);
+
+      expect(await validatorOf(funded)).toBe(publicValidator.toBase58());
+
+      vi.restoreAllMocks();
+      mockChain({ publicRollup: { [ataOf(sender)]: createMagicAtaAccountInfo(0n) } });
+
+      const empty = await post("/v1/spl/withdraw", { owner: sender, mint, amount: 1 }, privateByDefaultEnv);
+
+      expect(await validatorOf(empty)).toBe(teeValidator.toBase58());
+    });
+
+    it("uses the owner's token to find their Magic ATA when depositing", async () => {
+      const unauthenticated = mockChain({ privateRollup: { [ataOf(sender)]: createMagicAtaAccountInfo(5n) } });
+
+      const withoutToken = await post("/v1/spl/deposit", { owner: sender, mint, amount: 1 });
+
+      expect(await validatorOf(withoutToken)).toBe(publicValidator.toBase58());
+      expect(unauthenticated.rollupReads).toEqual([PUBLIC_ROLLUP]);
+
+      vi.restoreAllMocks();
+      const authenticated = mockChain({ privateRollup: { [ataOf(sender)]: createMagicAtaAccountInfo(5n) } });
+
+      const response = await post(
+        "/v1/spl/deposit",
+        { owner: sender, mint, amount: 1 },
+        routingEnv,
+        `${sender}.tee-token`,
+      );
+
+      expect(await validatorOf(response)).toBe(teeValidator.toBase58());
+      expect(authenticated.rollupReads.sort()).toEqual([`${PRIVATE_ROLLUP}/?token=tee-token`, PUBLIC_ROLLUP]);
+    });
+
+    it("reads the private balance from the rollup holding the account", async () => {
+      const { rollupReads } = mockChain({
+        delegations: [[eataOf(sender), teeValidator]],
+        publicRollup: { [ataOf(sender)]: createAccountInfo(4n) },
+        privateRollup: { [ataOf(sender)]: createAccountInfo(9n) },
+      });
+
+      const response = await app.request(
+        `/v1/spl/private-balance?address=${sender}&mint=${mint}`,
+        { headers: { authorization: `Bearer ${sender}.tee-token` } },
+        routingEnv,
+      );
+
+      expect(response.status, await response.clone().text()).toBe(200);
+      expect(await response.json()).toMatchObject({
+        location: "ephemeral",
+        balance: "9",
+        delegation: {
+          status: "delegated",
+          validator: teeValidator.toBase58(),
+          endpoint: PRIVATE_ROLLUP,
+        },
+      });
+      expect(rollupReads).toEqual([`${PRIVATE_ROLLUP}/?token=tee-token`]);
+    });
+
+    it("says where to log in when the private rollup holding the balance rejects the token", async () => {
+      const readBalance = () => app.request(
+        `/v1/spl/private-balance?address=${sender}&mint=${mint}`,
+        { headers: { authorization: `Bearer ${sender}.${MOCK_AUTH_TOKEN}` } },
+        routingEnv,
+      );
+      const rejection = "401 Unauthorized: {\"error\":\"InvalidToken\"}";
+      mockChain({ delegations: [[eataOf(sender), teeValidator]], privateRollup: new Error(rejection) });
+
+      const rejected = await readBalance();
+
+      expect(rejected.status).toBe(502);
+      expect(await rejected.json()).toEqual({
+        error: {
+          code: "RPC_ERROR",
+          message: "Failed to fetch token balance",
+          details: {
+            location: "ephemeral",
+            message: rejection,
+            hint: "Log in with cluster=mainnet-private to read this balance",
+          },
+        },
+      });
+
+      vi.restoreAllMocks();
+      mockChain({ delegations: [[eataOf(sender), teeValidator]], privateRollup: new Error("503 Service Unavailable") });
+
+      const unavailable = await readBalance();
+
+      expect(unavailable.status).toBe(502);
+      expect(await unavailable.json()).toEqual({
+        error: {
+          code: "RPC_ERROR",
+          message: "Failed to fetch token balance",
+          details: { location: "ephemeral", message: "503 Service Unavailable" },
+        },
+      });
+    });
+
+    it.each([
+      { name: "public", bindings: routingEnv },
+      { name: "private", bindings: privateByDefaultEnv },
+    ])("never sends the caller's token to the public rollup when the default cluster is $name", async ({ bindings }) => {
+      const readBalance = () => app.request(
+        `/v1/spl/private-balance?address=${sender}&mint=${mint}`,
+        { headers: { authorization: `Bearer ${sender}.tee-token` } },
+        bindings,
+      );
+      const delegated = mockChain({
+        delegations: [[eataOf(sender), publicValidator]],
+        publicRollup: { [ataOf(sender)]: createAccountInfo(4n) },
+      });
+
+      const response = await readBalance();
+
+      expect(response.status, await response.clone().text()).toBe(200);
+      expect(await response.json()).toMatchObject({ balance: "4" });
+      expect(delegated.rollupReads).toEqual([PUBLIC_ROLLUP]);
+
+      vi.restoreAllMocks();
+      const undelegated = mockChain();
+
+      await readBalance();
+
+      expect(undelegated.rollupReads.sort()).toEqual([
+        `${PRIVATE_ROLLUP}/?token=tee-token`,
+        PUBLIC_ROLLUP,
+      ]);
+    });
+
+    it("does not send the caller's token to a public rollup the request names", async () => {
+      const { rollupReads } = mockChain({
+        delegations: [[eataOf(sender), publicValidator]],
+        publicRollup: { [ataOf(sender)]: createAccountInfo(4n) },
+      });
+
+      const response = await app.request(
+        `/v1/spl/private-balance?address=${sender}&mint=${mint}&cluster=mainnet`,
+        { headers: { authorization: `Bearer ${sender}.tee-token` } },
+        routingEnv,
+      );
+
+      expect(response.status, await response.clone().text()).toBe(200);
+      expect(rollupReads).toEqual([PUBLIC_ROLLUP]);
+    });
+
+    it("fetches an undelegation's blockhash from a public rollup without the caller's token", async () => {
+      const blockhashReads: string[] = [];
+      vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: 1, result: { isDelegated: true, fqdn: `${PUBLIC_ROLLUP}/` } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ));
+      vi.spyOn(Connection.prototype, "getAccountInfo").mockResolvedValue(createMintAccountInfo(TOKEN_PROGRAM_ID));
+      vi.spyOn(Connection.prototype, "getLatestBlockhash").mockImplementation(
+        async function getLatestBlockhash(this: RoutedConnection) {
+          blockhashReads.push(this._rpcEndpoint);
+          return { blockhash: PUBLIC_ROLLUP_BLOCKHASH, lastValidBlockHeight: 123 };
+        },
+      );
+
+      const response = await post(
+        "/v1/spl/undelegate-ephemeral-ata",
+        { payer: sender, mint },
+        routingEnv,
+        `${sender}.tee-token`,
+      );
+
+      expect(response.status, await response.clone().text()).toBe(200);
+      expect(await response.json()).toMatchObject({ sendRpcEndpoint: PUBLIC_ROLLUP });
+      expect(blockhashReads).toEqual([PUBLIC_ROLLUP]);
+    });
+
+    it("falls back to the configured TEE endpoint when undelegating without a router fqdn", async () => {
+      const { blockhashReads } = mockChain({ delegations: [[eataOf(sender), teeValidator]] });
+      vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: 1, result: { isDelegated: false } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ));
+
+      const response = await post(
+        "/v1/spl/undelegate-ephemeral-ata",
+        { payer: sender, mint },
+        routingEnv,
+        `${sender}.tee-token`,
+      );
+
+      expect(response.status, await response.clone().text()).toBe(200);
+      expect(await response.json()).toMatchObject({ sendRpcEndpoint: PRIVATE_ROLLUP });
+      expect(blockhashReads).toEqual([`${PRIVATE_ROLLUP}/?token=tee-token`]);
+    });
+
+    it("reports a Magic ATA balance from whichever rollup holds it", async () => {
+      mockChain({ privateRollup: { [ataOf(sender)]: createMagicAtaAccountInfo(7n) } });
+
+      const response = await app.request(
+        `/v1/spl/private-balance?address=${sender}&mint=${mint}`,
+        { headers: { authorization: `Bearer ${sender}.tee-token` } },
+        routingEnv,
+      );
+
+      expect(response.status, await response.clone().text()).toBe(200);
+      expect(await response.json()).toMatchObject({
+        balance: "7",
+        delegation: { status: "undelegated" },
+      });
+    });
+
+    it("updates a stealth pool on the rollup holding it", async () => {
+      mockChain({ delegations: [[new PublicKey(stealthPool), teeValidator]] });
+
+      const response = await post(
+        "/v1/spl/stealth-pool",
+        {
+          payer: sender,
+          authority: sender,
+          handle: stealthHandle,
+          destinations: [recipient],
+        },
+        routingEnv,
+        `${sender}.tee-token`,
+      );
+
+      expect(response.status, await response.clone().text()).toBe(200);
+      expect(await response.json()).toMatchObject({
+        sendTo: "ephemeral",
+        sendRpcEndpoint: PRIVATE_ROLLUP,
+        recentBlockhash: PRIVATE_ROLLUP_BLOCKHASH,
+        setupTransaction: {
+          sendTo: "base",
+          recentBlockhash: BASE_BLOCKHASH,
+          validator: teeValidator.toBase58(),
+        },
+      });
+    });
+
+    it("cranks the queue of a named validator on its rollup", async () => {
+      const [transferQueue] = deriveTransferQueue(new PublicKey(mint), teeValidator);
+      const crankEndpoints: string[] = [];
+      mockChain({ base: { [transferQueue.toBase58()]: createQueueAccountInfo(DELEGATION_PROGRAM_ID) } });
+      vi.spyOn(Connection.prototype, "getSignaturesForAddress").mockImplementation(
+        async function getSignaturesForAddress(this: RoutedConnection) {
+          crankEndpoints.push(this._rpcEndpoint);
+          return [];
+        },
+      );
+      vi.spyOn(Connection.prototype, "getLatestBlockhashAndContext").mockResolvedValue({
+        context: { slot: 1 },
+        value: { blockhash: PRIVATE_ROLLUP_BLOCKHASH, lastValidBlockHeight: 123 },
+      });
+      vi.spyOn(Connection.prototype, "getEpochInfo").mockResolvedValue({
+        absoluteSlot: 1,
+        blockHeight: 1,
+        epoch: 1,
+        slotIndex: 1,
+        slotsInEpoch: 1,
+        transactionCount: 1,
+      });
+      vi.spyOn(Connection.prototype, "sendRawTransaction").mockImplementation(
+        async function sendRawTransaction(this: RoutedConnection) {
+          crankEndpoints.push(this._rpcEndpoint);
+          return "crank-signature";
+        },
+      );
+      vi.spyOn(Connection.prototype, "confirmTransaction").mockResolvedValue({
+        context: { slot: 1 },
+        value: { err: null },
+      } as never);
+
+      const response = await post("/v1/spl/transfer-queue/ensure-crank", {
+        mint,
+        validator: teeValidator.toBase58(),
+      });
+
+      expect(response.status, await response.clone().text()).toBe(200);
+      expect(await response.json()).toMatchObject({ crankSignature: "crank-signature" });
+      expect(crankEndpoints).toEqual([PRIVATE_ROLLUP, PRIVATE_ROLLUP]);
+    });
+
+    it("falls back to the TEE validator when a private rollup cannot be asked", async () => {
+      mockChain();
+      vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("upstream error", { status: 502 }));
+
+      const response = await post(
+        "/v1/spl/deposit",
+        { owner: sender, mint, amount: 1, cluster: "mainnet-private" },
+        { ...routingEnv, EPHEMERAL_TEE_RPC_URL: "https://private.unreachable.rpc.test" },
+      );
+
+      expect(await validatorOf(response)).toBe(teeValidator.toBase58());
+    });
+
+    describe("sending a signed transaction", () => {
+      function signedTransactionBase64(blockhash: string) {
+        const transaction = new Transaction().add(
+          SystemProgram.transfer({
+            fromPubkey: new PublicKey(sender),
+            toPubkey: new PublicKey(recipient),
+            lamports: 1,
+          }),
+        );
+        transaction.feePayer = new PublicKey(sender);
+        transaction.recentBlockhash = blockhash;
+
+        return transaction
+          .serialize({ requireAllSignatures: false, verifySignatures: false })
+          .toString("base64");
+      }
+
+      /** Each rollup recognizes its own blockhashes, and both the shared one. */
+      function mockRollups(rollups: { unreachable?: string } = {}) {
+        const sentTo: string[] = [];
+        const blockhashEndpoints: string[] = [];
+        const blockhashChecks = vi
+          .spyOn(Connection.prototype, "isBlockhashValid")
+          .mockImplementation(async function isBlockhashValid(this: RoutedConnection, blockhash) {
+            blockhashEndpoints.push(this._rpcEndpoint);
+            if (rollups.unreachable && this._rpcEndpoint.startsWith(rollups.unreachable)) {
+              throw new Error("request timed out");
+            }
+            if (this._rpcEndpoint === PRIVATE_ROLLUP) {
+              throw new Error("401 Unauthorized: Missing token query param");
+            }
+
+            return {
+              context: { slot: 1 },
+              value: blockhash === SHARED_BLOCKHASH || (this._rpcEndpoint.startsWith(PRIVATE_ROLLUP)
+                ? blockhash === PRIVATE_ROLLUP_BLOCKHASH
+                : blockhash === PUBLIC_ROLLUP_BLOCKHASH),
+            };
+          });
+        vi.spyOn(Connection.prototype, "sendRawTransaction").mockImplementation(
+          async function sendRawTransaction(this: RoutedConnection) {
+            sentTo.push(this._rpcEndpoint);
+            return "routed-signature";
+          },
+        );
+
+        return { sentTo, blockhashChecks, blockhashEndpoints };
+      }
+
+      it("submits an ephemeral transaction to the rollup it was built for", async () => {
+        const { sentTo, blockhashEndpoints } = mockRollups();
+
+        const response = await post(
+          "/v1/transaction/send",
+          { transactionBase64: signedTransactionBase64(PRIVATE_ROLLUP_BLOCKHASH), sendTo: "ephemeral" },
+          routingEnv,
+          `${sender}.tee-token`,
+        );
+
+        expect(response.status, await response.clone().text()).toBe(200);
+        expect(await response.json()).toMatchObject({
+          signature: "routed-signature",
+          confirmationRpcEndpoint: PRIVATE_ROLLUP,
+          confirmationRequiresAuthToken: true,
+        });
+        expect(blockhashEndpoints.sort()).toEqual([`${PRIVATE_ROLLUP}/?token=tee-token`, PUBLIC_ROLLUP]);
+        expect(sentTo).toEqual([`${PRIVATE_ROLLUP}/?token=tee-token`]);
+      });
+
+      it.each([
+        { name: "found by its blockhash", overrides: {} },
+        { name: "named by its cluster", overrides: { cluster: "mainnet" } },
+        { name: "kept by a custom base RPC", overrides: { cluster: "https://custom-base.rpc.test" } },
+        { name: "named by the endpoint a builder returned", overrides: { sendRpcEndpoint: PUBLIC_ROLLUP } },
+        {
+          name: "named by its endpoint next to the private cluster",
+          overrides: { sendRpcEndpoint: PUBLIC_ROLLUP, cluster: "mainnet-private" },
+        },
+        {
+          name: "of another network named by its endpoint",
+          overrides: { sendRpcEndpoint: env.EPHEMERAL_DEVNET_RPC_URL },
+          endpoint: env.EPHEMERAL_DEVNET_RPC_URL,
+        },
+      ])("submits to the public rollup $name without the caller's token", async ({
+        overrides,
+        endpoint = PUBLIC_ROLLUP,
+      }) => {
+        const { sentTo, blockhashEndpoints } = mockRollups();
+
+        const response = await post(
+          "/v1/transaction/send",
+          {
+            transactionBase64: signedTransactionBase64(PUBLIC_ROLLUP_BLOCKHASH),
+            sendTo: "ephemeral",
+            ...overrides,
+          },
+          privateByDefaultEnv,
+          `${sender}.tee-token`,
+        );
+
+        expect(response.status, await response.clone().text()).toBe(200);
+        expect(await response.json()).toMatchObject({
+          confirmationRpcEndpoint: endpoint,
+          confirmationRequiresAuthToken: false,
+        });
+        expect(blockhashEndpoints.filter(url => url.startsWith(PUBLIC_ROLLUP)))
+          .toEqual(Object.keys(overrides).length === 0 ? [PUBLIC_ROLLUP] : []);
+        expect(sentTo).toEqual([endpoint]);
+      });
+
+      it.each([
+        { name: "no rollup recognizes its blockhash", blockhash: BASE_BLOCKHASH, rollups: {}, authToken: `${sender}.tee-token` },
+        { name: "both rollups recognize its blockhash", blockhash: SHARED_BLOCKHASH, rollups: {}, authToken: `${sender}.tee-token` },
+        {
+          name: "the rollup it was built for cannot be asked",
+          blockhash: PRIVATE_ROLLUP_BLOCKHASH,
+          rollups: { unreachable: PRIVATE_ROLLUP },
+          authToken: `${sender}.tee-token`,
+        },
+        {
+          name: "the private rollup rejects the probe without a token",
+          blockhash: PRIVATE_ROLLUP_BLOCKHASH,
+          rollups: {},
+          authToken: undefined,
+        },
+      ])("sends an ephemeral transaction nowhere when $name", async ({ blockhash, rollups, authToken }) => {
+        for (const bindings of [routingEnv, privateByDefaultEnv]) {
+          const { sentTo } = mockRollups(rollups);
+
+          const response = await post(
+            "/v1/transaction/send",
+            { transactionBase64: signedTransactionBase64(blockhash), sendTo: "ephemeral" },
+            bindings,
+            authToken,
+          );
+
+          expect(response.status).toBe(502);
+          expect(await response.json()).toEqual({
+            error: {
+              code: "RPC_ERROR",
+              message: "Failed to send transaction",
+              details: {
+                sendTo: "ephemeral",
+                message: "No single rollup recognizes the transaction's blockhash. "
+                  + "Name the cluster or sendRpcEndpoint it was built for, or rebuild it.",
+              },
+            },
+          });
+          expect(sentTo).toEqual([]);
+
+          vi.restoreAllMocks();
+        }
+      });
+
+      it("keeps public sends working while the private rollup cannot be asked", async () => {
+        const { sentTo } = mockRollups({ unreachable: PRIVATE_ROLLUP });
+
+        const response = await post("/v1/transaction/send", {
+          transactionBase64: signedTransactionBase64(PUBLIC_ROLLUP_BLOCKHASH),
+          sendTo: "ephemeral",
+        });
+
+        expect(response.status, await response.clone().text()).toBe(200);
+        expect(sentTo).toEqual([PUBLIC_ROLLUP]);
+      });
+
+      it("treats one rollup configured under both names as one, whatever the spelling", async () => {
+        const { sentTo, blockhashChecks } = mockRollups();
+
+        const response = await post(
+          "/v1/transaction/send",
+          { transactionBase64: signedTransactionBase64(PRIVATE_ROLLUP_BLOCKHASH), sendTo: "ephemeral" },
+          { ...env, EPHEMERAL_RPC_URL: PRIVATE_ROLLUP, EPHEMERAL_TEE_RPC_URL: `${PRIVATE_ROLLUP}/` },
+          `${sender}.tee-token`,
+        );
+
+        expect(response.status, await response.clone().text()).toBe(200);
+        expect(await response.json()).toMatchObject({ confirmationRequiresAuthToken: true });
+        expect(sentTo).toEqual([`${PRIVATE_ROLLUP}/?token=tee-token`]);
+        expect(blockhashChecks).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        { name: "its cluster", overrides: { cluster: "mainnet" }, expected: PUBLIC_ROLLUP },
+        { name: "its endpoint", overrides: { sendRpcEndpoint: PUBLIC_ROLLUP }, expected: PUBLIC_ROLLUP },
+      ])("does not look for the rollup of a transaction that names $name", async ({ overrides, expected }) => {
+        const { sentTo, blockhashChecks } = mockRollups();
+
+        const response = await post("/v1/transaction/send", {
+          transactionBase64: signedTransactionBase64(PRIVATE_ROLLUP_BLOCKHASH),
+          sendTo: "ephemeral",
+          ...overrides,
+        });
+
+        expect(response.status, await response.clone().text()).toBe(200);
+        expect(sentTo).toEqual([expected]);
+        expect(blockhashChecks).not.toHaveBeenCalled();
+      });
+
+      it("sends a base transaction to the base layer without asking the rollups", async () => {
+        const { sentTo, blockhashChecks } = mockRollups();
+
+        const response = await post("/v1/transaction/send", {
+          transactionBase64: signedTransactionBase64(PRIVATE_ROLLUP_BLOCKHASH),
+          sendTo: "base",
+        });
+
+        expect(response.status, await response.clone().text()).toBe(200);
+        expect(sentTo).toEqual([routingEnv.BASE_RPC_URL]);
+        expect(blockhashChecks).not.toHaveBeenCalled();
+      });
+    });
+  });
 });
