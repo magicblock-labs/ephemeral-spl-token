@@ -33,6 +33,7 @@ import {
   SystemProgram,
   Transaction,
   TransactionInstruction,
+  VersionedTransaction,
 } from "@solana/web3.js";
 import nacl from "tweetnacl";
 
@@ -100,6 +101,13 @@ const DELEGATION_ROUTER_RPC_URLS = {
   mainnet: "https://router.magicblock.app/",
   devnet: "https://devnet-router.magicblock.app/",
 } as const;
+// Every network runs a public rollup and a TEE-backed private one.
+const PAIRED_CLUSTERS: Partial<Record<AppEnv["CLUSTER"], string>> = {
+  "mainnet": "mainnet-private",
+  "mainnet-private": "mainnet",
+  "devnet": "devnet-private",
+  "devnet-private": "devnet",
+};
 const TRANSFER_QUEUE_RENT_LAMPORTS = LAMPORTS_PER_SOL / 50;
 const PRIVATE_TRANSFER_MAX_DELAY_MS_LIMIT = 31n * 24n * 60n * 60n * 1000n;
 const TRANSFER_QUEUE_RECENT_SIGNATURE_LIMIT = 5;
@@ -150,6 +158,8 @@ type RpcConfig = {
   transferQueueCrankRpcUrl: string;
   cluster: "mainnet" | "devnet" | "custom";
   teeRpcUrl?: string;
+  /** Set on a rollup the worker knows to be public: see `isPublicRollupEndpoint`. */
+  tokenless?: boolean;
 };
 
 type ClusterConfigEnvVar
@@ -199,6 +209,15 @@ type ProjectedWritableAta = {
   eata: PublicKey;
   delegationRecord: PublicKey;
 };
+/**
+ * An account that ties a request to the rollup holding it: the validator its
+ * base-layer delegation names or, for a token balance that was never
+ * delegated, the rollup where its Magic ATA is funded.
+ */
+type RoutedAccount = {
+  delegated: PublicKey;
+  magicAta?: PublicKey;
+};
 
 function getBaseConnection(config: RpcConfig) {
   return getConnection(config.baseRpcUrl);
@@ -215,7 +234,10 @@ function getConnectionWithOptionalAuthToken(rpcUrl: string, authToken?: string) 
 }
 
 function getEphemeralConnection(config: RpcConfig, authToken?: string) {
-  return getConnectionWithOptionalAuthToken(config.ephemeralRpcUrl, authToken);
+  return getConnectionWithOptionalAuthToken(
+    config.ephemeralRpcUrl,
+    config.tokenless ? undefined : authToken,
+  );
 }
 
 async function createThrowawayAuthToken(rpcUrl: string) {
@@ -402,6 +424,56 @@ export function resolveRpcConfig(env: AppEnv, cluster?: string): RpcConfig {
   } catch {
     throw new ApiError(400, "INVALID_CLUSTER", "cluster must be \"mainnet\", \"devnet\", \"mainnet-private\", \"devnet-private\", or a valid http(s) URL");
   }
+}
+
+/**
+ * True for the public rollup of a network whose TEE the worker reaches at
+ * another endpoint. It does not authenticate, so a caller's token is never
+ * sent to it, however a request gets there. A URL that serves a TEE is never
+ * public: the token must reach it.
+ */
+function isPublicRollupEndpoint(env: AppEnv, endpoint: string) {
+  const target = normalizeRpcEndpoint(endpoint);
+  const networks = [
+    { rollup: env.EPHEMERAL_RPC_URL, tee: env.EPHEMERAL_TEE_RPC_URL },
+    { rollup: env.EPHEMERAL_DEVNET_RPC_URL, tee: env.EPHEMERAL_DEVNET_TEE_RPC_URL },
+  ].map(({ rollup, tee }) => ({ rollup: normalizeRpcEndpoint(rollup), tee: normalizeRpcEndpoint(tee) }));
+
+  return target !== undefined
+    && networks.every(({ tee }) => tee !== target)
+    && networks.some(({ rollup, tee }) => tee !== undefined && rollup === target);
+}
+
+/**
+ * The rollups a request may run on, preferred first: the one it names, else
+ * those of the default network, the other one only when the worker reaches it
+ * at a distinct endpoint.
+ */
+function resolveRollupRpcConfigs(env: AppEnv, cluster?: string): RpcConfig[] {
+  const preferred = resolveRpcConfig(env, cluster);
+  const paired = cluster === undefined ? PAIRED_CLUSTERS[env.CLUSTER] : undefined;
+  let other: RpcConfig | undefined;
+
+  try {
+    other = paired ? resolveRpcConfig(env, paired) : undefined;
+  } catch {
+    other = undefined;
+  }
+
+  const rollups = other && normalizeRpcEndpoint(other.ephemeralRpcUrl) !== normalizeRpcEndpoint(preferred.ephemeralRpcUrl)
+    ? [preferred, other]
+    : [preferred];
+
+  return rollups.map(rollup => ({ ...rollup, tokenless: isPublicRollupEndpoint(env, rollup.ephemeralRpcUrl) }));
+}
+
+/**
+ * The TEE validator's accounts live on the private rollup of a network, every
+ * other validator's on its public one.
+ */
+function rollupOfValidator(rollups: RpcConfig[], validator: PublicKey) {
+  const isTeeValidator = validator.equals(TEE_VALIDATOR);
+  return rollups.find(rollup => (rollup.teeRpcUrl !== undefined) === isTeeValidator) ?? rollups[0];
 }
 
 function resolvePrivateBaseToBaseTransferLookupTableAddress(env: AppEnv, cluster: "mainnet" | "devnet") {
@@ -927,6 +999,13 @@ function readDelegatedValidator(accountInfo: { owner: PublicKey; lamports: numbe
   return new PublicKey(Buffer.from(accountInfo.data).subarray(8, 40));
 }
 
+/** True when a delegation record names `ownerProgram` as the program that delegated the account. */
+function isDelegatedBy(accountInfo: { data: Buffer | Uint8Array } | null, ownerProgram: PublicKey) {
+  return accountInfo !== null
+    && accountInfo.data.length >= 72
+    && ownerProgram.equals(new PublicKey(Buffer.from(accountInfo.data).subarray(40, 72)));
+}
+
 function normalizeRpcEndpoint(value: unknown) {
   if (typeof value !== "string" || value.trim().length === 0) {
     return undefined;
@@ -1013,7 +1092,11 @@ async function tryResolveDelegationEndpointFromRouter(
   }
 }
 
-function getHardcodedTeeRpcEndpoint(config: RpcConfig, validator: PublicKey | undefined) {
+function getHardcodedTeeRpcEndpoint(
+  env: AppEnv,
+  config: RpcConfig,
+  validator: PublicKey | undefined,
+) {
   if (!validator?.equals(TEE_VALIDATOR)) {
     return undefined;
   }
@@ -1023,17 +1106,18 @@ function getHardcodedTeeRpcEndpoint(config: RpcConfig, validator: PublicKey | un
   }
 
   if (config.cluster === "devnet") {
-    return DEVNET_TEE_RPC_URL;
+    return env.EPHEMERAL_DEVNET_TEE_RPC_URL ?? DEVNET_TEE_RPC_URL;
   }
 
   if (config.cluster === "mainnet") {
-    return MAINNET_TEE_RPC_URL;
+    return env.EPHEMERAL_TEE_RPC_URL ?? MAINNET_TEE_RPC_URL;
   }
 
   return undefined;
 }
 
 async function resolveUndelegateEphemeralRpcEndpoint(
+  env: AppEnv,
   config: RpcConfig,
   delegatedAccount: PublicKey,
 ) {
@@ -1056,7 +1140,7 @@ async function resolveUndelegateEphemeralRpcEndpoint(
   }
 
   const delegatedValidator = readDelegatedValidator(delegationAccount);
-  const hardcodedEndpoint = getHardcodedTeeRpcEndpoint(config, delegatedValidator);
+  const hardcodedEndpoint = getHardcodedTeeRpcEndpoint(env, config, delegatedValidator);
 
   if (hardcodedEndpoint) {
     return hardcodedEndpoint;
@@ -1077,19 +1161,23 @@ async function resolveUndelegateEphemeralRpcEndpoint(
   );
 }
 
-async function assertProjectedWritableAtaValidators(
+/**
+ * The validator each account is delegated to on the base layer, if any. With
+ * `ownerProgram`, only for the accounts that program delegated.
+ */
+async function readDelegatedValidators(
   config: RpcConfig,
-  accounts: ProjectedWritableAta[],
-  validator: PublicKey,
+  delegatedAccounts: PublicKey[],
+  ownerProgram?: PublicKey,
 ) {
-  if (accounts.length === 0) {
-    return;
+  if (delegatedAccounts.length === 0) {
+    return [];
   }
 
-  let delegationAccounts: Awaited<ReturnType<Connection["getMultipleAccountsInfo"]>>;
+  let delegationRecords: Awaited<ReturnType<Connection["getMultipleAccountsInfo"]>>;
   try {
-    delegationAccounts = await getBaseConnection(config).getMultipleAccountsInfo(
-      accounts.map(account => account.delegationRecord),
+    delegationRecords = await getBaseConnection(config).getMultipleAccountsInfo(
+      delegatedAccounts.map(delegationRecordPdaFromDelegatedAccount),
       "confirmed",
     );
   } catch (error) {
@@ -1098,8 +1186,19 @@ async function assertProjectedWritableAtaValidators(
     });
   }
 
+  return delegationRecords.map(record =>
+    !ownerProgram || isDelegatedBy(record, ownerProgram) ? readDelegatedValidator(record) : undefined);
+}
+
+async function assertProjectedWritableAtaValidators(
+  config: RpcConfig,
+  accounts: ProjectedWritableAta[],
+  validator: PublicKey,
+) {
+  const delegatedValidators = await readDelegatedValidators(config, accounts.map(account => account.eata));
+
   const mismatchedAccounts = accounts.flatMap((account, index) => {
-    const delegatedValidator = readDelegatedValidator(delegationAccounts[index]);
+    const delegatedValidator = delegatedValidators[index];
 
     if (!delegatedValidator || delegatedValidator.equals(validator)) {
       return [];
@@ -1243,10 +1342,13 @@ async function resolveValidator(config: RpcConfig, explicitValidator?: string) {
     return parsePublicKey(explicitValidator, "validator");
   }
 
+  // A private rollup is run by the TEE validator even when it cannot be asked.
+  const fallbackValidator = config.teeRpcUrl ? TEE_VALIDATOR : DEFAULT_FALLBACK_VALIDATOR;
+
   try {
-    return await getValidatorFromRpc(config.ephemeralRpcUrl) ?? DEFAULT_FALLBACK_VALIDATOR;
+    return await getValidatorFromRpc(config.ephemeralRpcUrl) ?? fallbackValidator;
   } catch {
-    return DEFAULT_FALLBACK_VALIDATOR;
+    return fallbackValidator;
   }
 }
 
@@ -1300,31 +1402,75 @@ async function getBlockhashFromRpcEndpoint(
   );
 }
 
-function getTransactionSendRpcEndpoint(config: RpcConfig, input: SendTransactionRequest) {
-  if (input.sendRpcEndpoint !== undefined) {
-    if (input.sendTo !== "ephemeral") {
-      throw new ApiError(
-        400,
-        "INVALID_SEND_RPC_ENDPOINT",
-        "sendRpcEndpoint can only be used when sendTo is ephemeral",
-      );
-    }
-
-    const endpoint = normalizeRpcEndpoint(input.sendRpcEndpoint);
-    if (!endpoint) {
-      throw new ApiError(
-        400,
-        "INVALID_SEND_RPC_ENDPOINT",
-        "sendRpcEndpoint must be a valid http(s) URL",
-      );
-    }
-
-    return endpoint;
+function parseSendRpcEndpoint(input: SendTransactionRequest) {
+  if (input.sendRpcEndpoint === undefined) {
+    return undefined;
   }
 
-  return input.sendTo === "base"
-    ? config.baseRpcUrl
-    : config.ephemeralRpcUrl;
+  if (input.sendTo !== "ephemeral") {
+    throw new ApiError(
+      400,
+      "INVALID_SEND_RPC_ENDPOINT",
+      "sendRpcEndpoint can only be used when sendTo is ephemeral",
+    );
+  }
+
+  const endpoint = normalizeRpcEndpoint(input.sendRpcEndpoint);
+  if (!endpoint) {
+    throw new ApiError(
+      400,
+      "INVALID_SEND_RPC_ENDPOINT",
+      "sendRpcEndpoint must be a valid http(s) URL",
+    );
+  }
+
+  return endpoint;
+}
+
+function readRecentBlockhash(transaction: Uint8Array) {
+  try {
+    return VersionedTransaction.deserialize(transaction).message.recentBlockhash;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The rollup a signed transaction was built for: the only one that still
+ * recognizes the blockhash it carries. None, when no rollup or several claim
+ * it: validators with the same history derive the same blockhashes.
+ */
+async function findRollupOfTransaction(
+  rollups: RpcConfig[],
+  transaction: Uint8Array,
+  authToken?: string,
+) {
+  if (rollups.length === 1) {
+    return rollups[0];
+  }
+
+  const blockhash = readRecentBlockhash(transaction);
+
+  if (!blockhash) {
+    return undefined;
+  }
+
+  const recognized = await Promise.all(rollups.map(async (rollup) => {
+    try {
+      const { value } = await getEphemeralConnection(rollup, authToken).isBlockhashValid(blockhash, {
+        commitment: "processed",
+      });
+      return value;
+    } catch {
+      // A rollup that cannot be asked claims nothing, so an outage of one never
+      // blocks sends to the other. The other could only claim its blockhashes
+      // by sharing its whole history.
+      return false;
+    }
+  }));
+
+  const claimants = rollups.filter((_, index) => recognized[index]);
+  return claimants.length === 1 ? claimants[0] : undefined;
 }
 
 function decodeTransactionBase64(value: string) {
@@ -1359,13 +1505,8 @@ export async function sendSignedTransaction(
   input: SendTransactionRequest,
   authToken?: string,
 ): Promise<SendTransactionResponse> {
-  const config = resolveRpcConfig(env, input.cluster);
-  const rpcEndpoint = getTransactionSendRpcEndpoint(config, input);
-  const connection = input.sendTo === "base"
-    ? getBaseConnection(config)
-    : getConnectionWithOptionalAuthToken(rpcEndpoint, authToken);
-  const confirmationRpcEndpoint = rpcEndpoint;
-  const confirmationRequiresAuthToken = input.sendTo === "ephemeral";
+  const rollups = resolveRollupRpcConfigs(env, input.cluster);
+  const sendRpcEndpoint = parseSendRpcEndpoint(input);
   const transaction = decodeTransactionBase64(input.transactionBase64);
   const options: SendOptions = {
     preflightCommitment: "confirmed",
@@ -1386,6 +1527,31 @@ export async function sendSignedTransaction(
       "recentBlockhash and lastValidBlockHeight are required when confirm is true",
     );
   }
+
+  // An ephemeral transaction goes to the endpoint it names, else to the rollup
+  // it was built for.
+  const rollup = input.sendTo === "ephemeral" && !sendRpcEndpoint
+    ? await findRollupOfTransaction(rollups, transaction, authToken)
+    : undefined;
+  const rpcEndpoint = input.sendTo === "base"
+    ? rollups[0].baseRpcUrl
+    : sendRpcEndpoint ?? rollup?.ephemeralRpcUrl;
+
+  if (!rpcEndpoint) {
+    // Guessing could hand a private transaction to the public rollup.
+    throw new ApiError(502, "RPC_ERROR", "Failed to send transaction", {
+      sendTo: input.sendTo,
+      message: "No single rollup recognizes the transaction's blockhash. "
+        + "Name the cluster or sendRpcEndpoint it was built for, or rebuild it.",
+    });
+  }
+
+  const withholdToken = input.sendTo === "ephemeral" && isPublicRollupEndpoint(env, rpcEndpoint);
+  const connection = input.sendTo === "base"
+    ? getBaseConnection(rollups[0])
+    : getConnectionWithOptionalAuthToken(rpcEndpoint, withholdToken ? undefined : authToken);
+  const confirmationRpcEndpoint = rpcEndpoint;
+  const confirmationRequiresAuthToken = input.sendTo === "ephemeral" && !withholdToken;
 
   try {
     const signature = await connection.sendRawTransaction(transaction, options);
@@ -1712,22 +1878,80 @@ async function trySerializePrivateBaseToBaseTransferTransactionWithLookupTable(
   }
 }
 
-export async function buildDepositTransaction(env: AppEnv, input: DepositRequest) {
+/** The token balance of `owner`: its eATA once delegated, its Magic ATA until then. */
+function tokenBalanceOf(owner: PublicKey, mint: PublicKey, tokenProgram: PublicKey): RoutedAccount {
+  return {
+    delegated: deriveEphemeralAta(owner, mint)[0],
+    magicAta: getAssociatedTokenAddressSync(mint, owner, true, tokenProgram),
+  };
+}
+
+/**
+ * Where a request runs. A named `cluster` settles it. Otherwise the request
+ * follows its validator: the one it names, else the one its accounts are
+ * already delegated to, else the rollup already holding their funded Magic
+ * ATA. Only accounts that live nowhere yet take the default cluster. Earlier
+ * accounts bind first.
+ */
+async function resolveRoutedRpcConfig(
+  env: AppEnv,
+  request: { cluster?: string; validator?: string },
+  accounts: RoutedAccount[] = [],
+  authToken?: string,
+): Promise<RpcConfig> {
+  const rollups = resolveRollupRpcConfigs(env, request.cluster);
+  const [preferred] = rollups;
+
+  if (rollups.length === 1) {
+    return preferred;
+  }
+
+  // Only the token program's own delegations say where a balance lives.
+  const validator = request.validator
+    ? parsePublicKey(request.validator, "validator")
+    : (await readDelegatedValidators(
+        preferred,
+        accounts.map(account => account.delegated),
+        EPHEMERAL_SPL_TOKEN_PROGRAM_ID,
+      )).find(Boolean);
+
+  if (validator) {
+    return rollupOfValidator(rollups, validator);
+  }
+
+  for (const { magicAta } of accounts) {
+    const funded = magicAta && await findFundedMagicAta(rollups, magicAta, authToken);
+
+    if (funded) {
+      return funded.rollup;
+    }
+  }
+
+  return preferred;
+}
+
+export async function buildDepositTransaction(env: AppEnv, input: DepositRequest, authToken?: string) {
   try {
-    const config = resolveRpcConfig(env, input.cluster);
+    const network = resolveRpcConfig(env, input.cluster);
     const owner = parsePublicKey(input.owner, "owner");
     const mint = parsePublicKey(
-      input.mint ?? (config.cluster === "devnet" ? DEFAULT_DEPOSIT_DEVNET_MINT : DEFAULT_DEPOSIT_MINT),
+      input.mint ?? (network.cluster === "devnet" ? DEFAULT_DEPOSIT_DEVNET_MINT : DEFAULT_DEPOSIT_MINT),
       "mint",
     );
     const amount = parseAmount(input.amount, "amount");
     const { sponsor, payer, feePayer, partialSigners, relayFee } = resolveGaslessSponsorship(
-      "deposit", env, config, owner, mint, amount, input.gasless,
+      "deposit", env, network, owner, mint, amount, input.gasless,
+    );
+    const tokenProgram = input.mint !== undefined
+      ? await resolveMintTokenProgram(network, mint)
+      : TOKEN_PROGRAM_ID;
+    const config = await resolveRoutedRpcConfig(
+      env,
+      input,
+      [tokenBalanceOf(owner, mint, tokenProgram)],
+      authToken,
     );
     const validator = await resolveDepositValidator(config, input.validator);
-    const tokenProgram = input.mint !== undefined
-      ? await resolveMintTokenProgram(config, mint)
-      : TOKEN_PROGRAM_ID;
     const blockhash = await getBlockhash(config, "base");
     const nativeSolWrapInstructions = await createNativeSolWrapInstructionsIfNeeded(
       config,
@@ -1804,6 +2028,29 @@ async function getEphemeralMagicAta(
 }
 
 /**
+ * The first rollup where a Magic ATA holds tokens, with the balance found
+ * there. A rollup that is unreachable or gates the read holds nothing as far
+ * as this caller can tell.
+ */
+async function findFundedMagicAta(rollups: RpcConfig[], ata: PublicKey, authToken?: string) {
+  const balances = await Promise.all(rollups.map(async (rollup) => {
+    if (rollup.teeRpcUrl && !authToken) {
+      return 0n;
+    }
+
+    try {
+      const accountInfo = await getEphemeralMagicAta(rollup, ata, authToken);
+      return accountInfo ? (parseTokenAmount(accountInfo) ?? 0n) : 0n;
+    } catch {
+      return 0n;
+    }
+  }));
+  const index = balances.findIndex(balance => balance > 0n);
+
+  return index === -1 ? undefined : { rollup: rollups[index], balance: balances[index] };
+}
+
+/**
  * True when the owner's ephemeral balance lives in a Magic ATA (no
  * delegated eATA backs it), so withdrawal must skip the eATA instructions
  * and drain the Magic ATA directly.
@@ -1826,12 +2073,12 @@ async function isMagicAtaEphemeralSource(
 
 export async function buildWithdrawTransaction(env: AppEnv, input: WithdrawRequest, authToken?: string) {
   try {
-    const config = resolveRpcConfig(env, input.cluster);
+    const network = resolveRpcConfig(env, input.cluster);
     const owner = parsePublicKey(input.owner, "owner");
     const mint = parsePublicKey(input.mint, "mint");
     const amount = parseAmount(input.amount, "amount");
     const { sponsor, payer, feePayer, partialSigners, relayFee } = resolveGaslessSponsorship(
-      "withdraw", env, config, owner, mint, amount, input.gasless,
+      "withdraw", env, network, owner, mint, amount, input.gasless,
     );
     const ephemeralFee = input.feeBalance === "ephemeral";
     if (ephemeralFee && (!sponsor || input.idempotent === false)) {
@@ -1841,18 +2088,19 @@ export async function buildWithdrawTransaction(env: AppEnv, input: WithdrawReque
         "feeBalance=ephemeral requires gasless=true and the idempotent withdrawal flow",
       );
     }
+    const tokenProgram = await resolveMintTokenProgram(network, mint);
+    const config = await resolveRoutedRpcConfig(
+      env,
+      input,
+      [tokenBalanceOf(owner, mint, tokenProgram)],
+      authToken,
+    );
     const validator = await resolveValidator(config, input.validator);
-    const tokenProgram = await resolveMintTokenProgram(config, mint);
     const blockhash = await getBlockhash(config, "base");
 
     if (ephemeralFee) {
       // Only sponsor a real ER balance that covers amount.
-      const { balance } = await getPrivateBalance(
-        env,
-        { address: input.owner, mint: input.mint, cluster: input.cluster },
-        authToken,
-        validator,
-      );
+      const { balance } = await readPrivateBalance(env, [config], owner, mint, tokenProgram, authToken, validator);
       if (BigInt(balance) < amount) {
         throw new ApiError(400, "INSUFFICIENT_EPHEMERAL_BALANCE", "The ephemeral balance does not cover amount", {
           balance,
@@ -2007,8 +2255,12 @@ export async function buildUndelegateEphemeralAtaTransaction(
     const mint = parsePublicKey(input.mint, "mint");
     await resolveMintTokenProgram(config, mint);
     const [ephemeralAta] = deriveEphemeralAta(payer, mint);
-    const sendRpcEndpoint = await resolveUndelegateEphemeralRpcEndpoint(config, ephemeralAta);
-    const blockhash = await getBlockhashFromRpcEndpoint(sendRpcEndpoint, "ephemeral", authToken);
+    const sendRpcEndpoint = await resolveUndelegateEphemeralRpcEndpoint(env, config, ephemeralAta);
+    const blockhash = await getBlockhashFromRpcEndpoint(
+      sendRpcEndpoint,
+      "ephemeral",
+      isPublicRollupEndpoint(env, sendRpcEndpoint) ? undefined : authToken,
+    );
     const instructions = [
       undelegateIx(payer, mint),
     ];
@@ -2046,12 +2298,12 @@ export async function buildUpdateStealthPoolTransaction(
   try {
     requireAuthToken(authToken, "authToken is required to initialize stealth pool destinations inside the ER");
 
-    const config = resolveRpcConfig(env, input.cluster);
+    const { handleStorage, stealthPool } = resolveStealthPool(input.handle);
+    const config = await resolveRoutedRpcConfig(env, input, [{ delegated: stealthPool }], authToken);
     const payer = parsePublicKey(input.payer, "payer");
     const authority = parsePublicKey(input.authority, "authority");
     const destinations = input.destinations.map((destination, index) =>
       parsePublicKey(destination, `destinations[${index}]`));
-    const { handleStorage, stealthPool } = resolveStealthPool(input.handle);
     const flags = input.splitAcrossKeys ? STEALTH_POOL_SPLIT_ACROSS_KEYS_FLAG : 0;
     const validator = await resolveValidator(config, input.validator);
     const setupBlockhash = await getBlockhash(config, "base");
@@ -2091,6 +2343,10 @@ export async function buildUpdateStealthPoolTransaction(
       payer,
       initializeBlockhash,
       validator,
+      [],
+      undefined,
+      undefined,
+      config.ephemeralRpcUrl,
     );
 
     return {
@@ -2128,11 +2384,39 @@ export async function getStealthPoolStatus(
   }
 }
 
+/**
+ * The accounts a transfer leaves or lands in inside a rollup. A public base
+ * transfer touches none.
+ */
+function transferRoutedAccounts(
+  input: TransferRequest,
+  from: PublicKey,
+  to: PublicKey,
+  mint: PublicKey,
+  tokenProgram: PublicKey,
+): RoutedAccount[] {
+  if (input.fromBalance === "ephemeral") {
+    return [tokenBalanceOf(from, mint, tokenProgram)];
+  }
+
+  if (input.visibility !== "private") {
+    return [];
+  }
+
+  if (input.toBalance === "ephemeral") {
+    return [tokenBalanceOf(to, mint, tokenProgram)];
+  }
+
+  // `to` may be a stealth pool, named by handle or by address: a pool resolves
+  // its destinations only on the validator holding it.
+  return [{ delegated: to }, tokenBalanceOf(from, mint, tokenProgram)];
+}
+
 export async function buildTransferTransaction(env: AppEnv, input: TransferRequest, authToken?: string) {
   try {
-    const config = resolveRpcConfig(env, input.cluster);
+    const network = resolveRpcConfig(env, input.cluster);
     const from = parsePublicKey(input.from, "from");
-    const to = await resolveTransferDestination(config, input);
+    const to = await resolveTransferDestination(network, input);
     const mint = parsePublicKey(input.mint, "mint");
     const allowZeroAmount = input.visibility === "private"
       && input.fromBalance === "base"
@@ -2216,7 +2500,7 @@ export async function buildTransferTransaction(env: AppEnv, input: TransferReque
     }
 
     const { sponsor, payer, feePayer, partialSigners, relayFee } = resolveGaslessSponsorship(
-      "transfer", env, config, from, mint, amount, input.gasless,
+      "transfer", env, network, from, mint, amount, input.gasless,
     );
     const privateTransferFee = isPrivateBaseToBaseTransfer(input) ? privateTransferFeeAmount(transferAmount) : 0n;
 
@@ -2248,11 +2532,17 @@ export async function buildTransferTransaction(env: AppEnv, input: TransferReque
       || input.fromBalance === "base"
       || input.initVaultIfMissing;
 
+    const tokenProgram = await resolveMintTokenProgram(network, mint);
+    const config = await resolveRoutedRpcConfig(
+      env,
+      input,
+      transferRoutedAccounts(input, from, to, mint, tokenProgram),
+      authToken,
+    );
     const validator = shouldResolveValidator
       ? await resolveValidator(config, input.validator)
       : undefined;
 
-    const tokenProgram = await resolveMintTokenProgram(config, mint);
     if (validator && isPrivateBaseToBaseTransfer(input)) {
       const sourceAta = getAssociatedTokenAddressSync(mint, from, true, tokenProgram);
       const [sourceEata] = deriveEphemeralAta(from, mint);
@@ -2390,7 +2680,11 @@ export async function buildTransferTransaction(env: AppEnv, input: TransferReque
   }
 }
 
-function toBalanceDelegation(config: RpcConfig, validator: PublicKey | undefined): BalanceDelegation {
+function toBalanceDelegation(
+  env: AppEnv,
+  config: RpcConfig,
+  validator: PublicKey | undefined,
+): BalanceDelegation {
   if (!validator) {
     return { status: "undelegated" };
   }
@@ -2398,7 +2692,7 @@ function toBalanceDelegation(config: RpcConfig, validator: PublicKey | undefined
   return {
     status: "delegated",
     validator: validator.toBase58(),
-    endpoint: getHardcodedTeeRpcEndpoint(config, validator),
+    endpoint: getHardcodedTeeRpcEndpoint(env, config, validator),
   };
 }
 
@@ -2423,7 +2717,7 @@ export async function getBaseBalance(env: AppEnv, input: BalanceRequest): Promis
       ata: ata.toBase58(),
       location: "base",
       balance: balance.toString(),
-      delegation: toBalanceDelegation(config, readDelegatedValidator(delegationRecordInfo)),
+      delegation: toBalanceDelegation(env, config, readDelegatedValidator(delegationRecordInfo)),
     };
   } catch (error) {
     throw new ApiError(502, "RPC_ERROR", "Failed to fetch token balance", {
@@ -2437,12 +2731,28 @@ export async function getPrivateBalance(
   env: AppEnv,
   input: BalanceRequest,
   authToken?: string,
-  expectedValidator?: PublicKey,
 ) {
-  const config = resolveRpcConfig(env, input.cluster);
+  const rollups = resolveRollupRpcConfigs(env, input.cluster);
   const owner = parsePublicKey(input.address, "address");
   const mint = parsePublicKey(input.mint, "mint");
-  const tokenProgram = await resolveMintTokenProgram(config, mint);
+  const tokenProgram = await resolveMintTokenProgram(rollups[0], mint);
+
+  return readPrivateBalance(env, rollups, owner, mint, tokenProgram, authToken);
+}
+
+/**
+ * The balance `owner` holds inside the rollup it lives on among `rollups`:
+ * the one its eATA is delegated to, else the one holding its Magic ATA.
+ */
+async function readPrivateBalance(
+  env: AppEnv,
+  rollups: RpcConfig[],
+  owner: PublicKey,
+  mint: PublicKey,
+  tokenProgram: PublicKey,
+  authToken?: string,
+  expectedValidator?: PublicKey,
+): Promise<BalanceResponse> {
   const ata = getAssociatedTokenAddressSync(mint, owner, true, tokenProgram);
   const [eata] = deriveEphemeralAta(owner, mint);
   const zeroBalanceResponse: BalanceResponse = {
@@ -2453,23 +2763,22 @@ export async function getPrivateBalance(
     balance: "0",
   };
 
+  let holder: RpcConfig | undefined;
+
   try {
-    const delegationRecord = await getDelegationRecord(getBaseConnection(config), eata);
+    const delegationRecord = await getDelegationRecord(getBaseConnection(rollups[0]), eata);
     if (delegationRecord.status !== DelegationStatus.Delegated) {
-      // The owner may hold a Magic ATA that exists only inside the ER.
-      try {
-        const accountInfo = await getEphemeralMagicAta(config, ata, authToken);
-        if (accountInfo) {
-          const balance = parseTokenAmount(accountInfo) ?? 0n;
-          return { ...zeroBalanceResponse, balance: balance.toString(), delegation: { status: "undelegated" } };
-        }
-      } catch {
-        // The ER may be unreachable or gate the read; keep the zero response.
-      }
-      return { ...zeroBalanceResponse, delegation: { status: "undelegated" } };
+      // The owner may hold a Magic ATA that exists only inside a rollup.
+      const magicAta = await findFundedMagicAta(rollups, ata, authToken);
+      return {
+        ...zeroBalanceResponse,
+        balance: (magicAta?.balance ?? 0n).toString(),
+        delegation: { status: "undelegated" },
+      };
     }
 
-    const validator = expectedValidator ?? await resolveRequiredValidator(config);
+    holder = rollupOfValidator(rollups, delegationRecord.validator);
+    const validator = expectedValidator ?? await resolveRequiredValidator(holder);
     if (!delegationRecord.validator.equals(validator)) {
       throw new ApiError(400, "EATA_DELEGATED_ELSEWHERE", "eATA is delegated to a different validator", {
         eata: eata.toBase58(),
@@ -2478,7 +2787,7 @@ export async function getPrivateBalance(
       });
     }
 
-    const accountInfo = await getEphemeralConnection(config, authToken).getAccountInfo(ata, "confirmed");
+    const accountInfo = await getEphemeralConnection(holder, authToken).getAccountInfo(ata, "confirmed");
     const balance = accountInfo ? (parseTokenAmount(accountInfo) ?? 0n) : 0n;
 
     return {
@@ -2487,7 +2796,7 @@ export async function getPrivateBalance(
       ata: ata.toBase58(),
       location: "ephemeral",
       balance: balance.toString(),
-      delegation: toBalanceDelegation(config, delegationRecord.validator),
+      delegation: toBalanceDelegation(env, holder, delegationRecord.validator),
     };
   } catch (error) {
     if (error instanceof ApiError) {
@@ -2497,6 +2806,10 @@ export async function getPrivateBalance(
     throw new ApiError(502, "RPC_ERROR", "Failed to fetch token balance", {
       location: "ephemeral",
       message: getSanitizedErrorMessage(error),
+      // A private rollup only honours the tokens it issued.
+      ...(holder?.teeRpcUrl && isAuthFilteredRpcError(error)
+        ? { hint: `Log in with cluster=${holder.cluster}-private to read this balance` }
+        : {}),
     });
   }
 }
@@ -2693,7 +3006,7 @@ export async function ensureTransferQueueCrank(
   env: AppEnv,
   input: TransferQueueEnsureCrankRequest,
 ): Promise<TransferQueueEnsureCrankResponse> {
-  const config = resolveRpcConfig(env, input.cluster);
+  const config = await resolveRoutedRpcConfig(env, input);
   const mint = parsePublicKey(input.mint, "mint");
   const validator = await resolveRequiredValidator(config, input.validator);
   const [transferQueue] = deriveTransferQueue(mint, validator);
@@ -2754,7 +3067,7 @@ export async function getMintInitializationStatus(
   input: MintInitializationRequest,
   backgroundScheduler?: BackgroundTaskScheduler,
 ): Promise<MintInitializationResponse> {
-  const config = resolveRpcConfig(env, input.cluster);
+  const config = await resolveRoutedRpcConfig(env, input);
   const mint = parsePublicKey(input.mint, "mint");
   const validator = await resolveRequiredValidator(config, input.validator);
   const [transferQueue] = deriveTransferQueue(mint, validator);

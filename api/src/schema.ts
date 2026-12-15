@@ -102,7 +102,7 @@ export const clusterSchema = z
   .openapi({
     example: "mainnet",
     description:
-      "Optional, defaults to `mainnet`. `mainnet` and `devnet` route to the public ephemeral RPC for that network; `mainnet-private` and `devnet-private` route to the TEE-backed Private Ephemeral Rollup and are required for auth and bearer-token-gated reads. A custom http(s) RPC URL overrides only the base RPC while keeping the configured ephemeral RPC.",
+      "Optional. `mainnet` and `devnet` name the public ephemeral RPC for that network; `mainnet-private` and `devnet-private` name its TEE-backed Private Ephemeral Rollup. A named cluster pins the request to it. When omitted, the request runs on the rollup that already holds its account: the one its `validator` or its delegated balance belongs to, and the default (`mainnet`) for an account that lives on neither. Auth is not routed: `challenge` and `login` require a `-private` cluster, and a private rollup only accepts the tokens it issued. A custom http(s) RPC URL overrides only the base RPC while keeping the configured ephemeral RPC.",
   });
 
 export const visibilitySchema = z

@@ -61,7 +61,10 @@ function getBackgroundScheduler(c: { executionCtx: BackgroundScheduler }) {
 export const depositHandler: RouteHandler<typeof depositRoute, RouteEnv> = async (c) => {
   const env = getEnv(c.env);
   const body = c.req.valid("json") as DepositRequest;
-  const response = await buildDepositTransaction(env, body);
+  const rawAuthToken = parseAuthToken(c.req.header());
+  // A deposit is not gated: the token only helps find the owner's balance.
+  const authToken = rawAuthToken === undefined ? undefined : splitAuthToken(rawAuthToken).token;
+  const response = await buildDepositTransaction(env, body, authToken);
   return c.json(response, 200);
 };
 
