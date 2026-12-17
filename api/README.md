@@ -655,7 +655,7 @@ Add `"gasless": true` to either request to use the configured sponsor for transa
 - The requested `amount` must be at least `500000` (0.5 USDC/USDT). It remains the deposit or withdrawal amount.
 - A relay fee of `200000` (0.2 USDC/USDT) in the same mint is charged upfront from the owner's existing base-chain ATA to the sponsor ATA. For a deposit of 1 USDC, the wallet needs 1.2 USDC. For a withdrawal of 1 USDC, the wallet needs 0.2 USDC on the base chain and 1 USDC in the ephemeral balance; the relay fee cannot come from the pending withdrawal proceeds.
 - `GASLESS_SPONSOR_SECRET_KEY` must be configured, and the sponsor ATA for the selected mint must already exist. The sponsor must have SOL for transaction fees and instruction payer costs.
-- Sponsored deposits and withdrawals reject custom clusters and off-curve owners. These restrictions do not change requests where `gasless` is omitted or `false`.
+- Sponsored deposits and withdrawals reject custom clusters and off-curve owners. The configured sponsor address is never accepted as a transaction account, regardless of whether `gasless` is enabled.
 - Sponsored responses include `fees.tokens: "200000"` for the owner-paid relay fee and `fees.lamports: "3000000"` for the sponsor-paid shuttle delegation fee, or `"0"` when `idempotent: false` skips the shuttle flow. These values exclude network transaction fees and account rent.
 
 For shuttle flows (`idempotent` omitted or `true`), the relay fee is collected when the base-chain transaction succeeds, before asynchronous settlement completes; a later settlement failure does not automatically refund it.
@@ -762,8 +762,10 @@ Gasless transfer validation:
 - when `gasless` is `true`, `GASLESS_SPONSOR_SECRET_KEY` must be configured
 - the configured sponsor becomes the transaction fee payer and signs the transaction
 - the API prepends a 0.2 USDC/USDT relay-fee token transfer from the sender to the sponsor ATA
+- gasless transfers require a mainnet or devnet cluster (including private clusters); custom cluster URLs are unsupported
 - gasless transfers require an approved stablecoin mint: mainnet USDC, mainnet USDT, or devnet USDC
 - gasless transfers must be at least 0.5 USDC/USDT
+- gasless transfers reject requests referencing the configured sponsor address (which is also rejected in non-gasless requests)
 - if `from` is an off-curve PDA owner, `gasless: true` is ignored because gasless transfers require a supported wallet sender
 
 Relevant fields:

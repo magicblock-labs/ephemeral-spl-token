@@ -250,7 +250,7 @@ export type StealthPoolStatusResponse = z.infer<typeof stealthPoolStatusResponse
 
 const depositWithdrawGaslessSchema = z.boolean().openapi({
   example: true,
-  description: "Optional. Defaults to false. Uses the configured sponsor as payer and charges 0.2 USDC/USDT from the owner's existing base-chain ATA, in addition to amount. Requires GASLESS_SPONSOR_SECRET_KEY, an existing sponsor ATA, an on-curve owner, mainnet USDC/USDT or devnet USDC (including private clusters), and amount of at least 0.5 tokens. Custom clusters are unsupported. The returned transaction includes the sponsor signature; the owner must still sign.",
+  description: "Optional. Defaults to false. Uses the configured sponsor as payer and charges 0.2 USDC/USDT from the owner's existing base-chain ATA, in addition to amount. Requires GASLESS_SPONSOR_SECRET_KEY, an existing sponsor ATA, an on-curve owner distinct from the sponsor, mainnet USDC/USDT or devnet USDC (including private clusters), and amount of at least 0.5 tokens. Custom clusters are unsupported. The returned transaction includes the sponsor signature; the owner must still sign.",
 }).optional();
 
 export const depositRequestSchema = z.object({
@@ -372,7 +372,7 @@ export const transferRequestSchema = z.object({
   }).optional(),
   gasless: z.boolean().openapi({
     example: true,
-    description: "Optional. When true, the API uses the configured sponsor as transaction fee payer and prepends a 0.2 USDC/USDT relay-fee token transfer to the sponsor ATA. Requires GASLESS_SPONSOR_SECRET_KEY, an approved stablecoin mint (mainnet USDC/USDT or devnet USDC), and at least 0.5 USDC/USDT.",
+    description: "Optional. When true, the API uses the configured sponsor as transaction fee payer and prepends a 0.2 USDC/USDT relay-fee token transfer to the sponsor ATA. Requires GASLESS_SPONSOR_SECRET_KEY, a sender distinct from the sponsor, an approved stablecoin mint (mainnet USDC/USDT or devnet USDC), and at least 0.5 USDC/USDT. Custom clusters are unsupported.",
   }).optional(),
   legacy: z.boolean().openapi({
     description: "Optional. Defaults to false. When true, skips lookup-table compilation and returns a legacy transaction.",

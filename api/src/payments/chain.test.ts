@@ -179,6 +179,14 @@ describe("payment transaction preparation and verification", () => {
     expect(rpc.state.calls).toEqual([]);
   });
 
+  it("rejects the configured gasless sponsor as payer or recipient before RPC calls", async () => {
+    const sponsor = Keypair.generate();
+    const envWithSponsor = { ...rpc.env, GASLESS_SPONSOR_SECRET_KEY: JSON.stringify(Array.from(sponsor.secretKey)) };
+    await expect(preparePayment(envWithSponsor, { ...terms, payer: sponsor.publicKey.toBase58() })).rejects.toMatchObject({ code: "INVALID_SPONSOR_ACCOUNT" });
+    await expect(preparePayment(envWithSponsor, { ...terms, recipient: sponsor.publicKey.toBase58() })).rejects.toMatchObject({ code: "INVALID_SPONSOR_ACCOUNT" });
+    expect(rpc.state.calls).toEqual([]);
+  });
+
   it.each([
     ["amount", (tx: Transaction) => { tx.instructions[0].data.writeBigUInt64LE(1n, 1); }],
     ["recipient", (tx: Transaction) => { tx.instructions[0].keys[1].pubkey = otherValidator; }],
