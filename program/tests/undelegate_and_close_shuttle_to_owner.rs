@@ -128,6 +128,36 @@ async fn undelegate_and_close_shuttle_ignores_a_stale_closed_shuttle_eata() {
     assert_eq!(committed, vec![fixture.shuttle_wallet_ata]);
 }
 
+#[tokio::test]
+#[serial]
+async fn close_preserves_escrow_index_83_with_and_without_stash_args() {
+    use magicblock_magic_program_api::args::UndelegateTypeArgs;
+
+    let mut fixture = setup("close_escrow_index_83").await;
+    let payer = fixture.payer_kp.pubkey();
+    take_captured_intent_bundles(utils::magic_program_id());
+    let escrow_index = [83];
+    let stash_args = [escrow_index.as_slice(), payer.as_ref(), &[1]].concat();
+
+    for args in [escrow_index.as_slice(), stash_args.as_slice()] {
+        let mut ix = undelegate_and_close_ix(&fixture, fixture.shuttle_eata);
+        ix.data.extend_from_slice(args);
+        send(&mut fixture, ix).await.unwrap();
+
+        let bundles = take_captured_intent_bundles(utils::magic_program_id());
+        assert_eq!(bundles.len(), 1);
+        let undelegate = bundles[0].args.commit_and_undelegate.as_ref().unwrap();
+        let UndelegateTypeArgs::WithBaseActions { base_actions } = &undelegate.undelegate_type else {
+            panic!("expected a post-undelegate close action");
+        };
+        assert_eq!(base_actions.len(), 1);
+        assert_eq!(
+            base_actions[0].args.data,
+            utils::TestInternalInstruction::SettleAndCloseShuttleIntent.with_data(args)
+        );
+    }
+}
+
 /// Without reading the shuttle EATA, its address stays bound to the shuttle and the
 /// mint of the shuttle wallet ATA.
 #[tokio::test]
