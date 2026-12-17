@@ -38,7 +38,7 @@ pub use reset_ephemeral_ata_permission::ResetEphemeralAtaPermissionArgs;
 pub use schedule_private_transfer::SchedulePrivateTransferArgs;
 pub use async_lamports_transfer::AsyncLamportsTransferArgs;
 pub use async_queued_private_transfer::{CloseStashArgs, CloseStashArgsView, AsyncQueuedPrivateTransferArgs};
-pub use async_shuttle_close::AsyncShuttleCloseArgs;
+pub use async_shuttle_close::{AsyncShuttleCloseArgs, AsyncShuttleCloseArgsView};
 pub use async_shuttle_transfer::AsyncShuttleTransferArgs;
 pub use async_shuttle_withdraw::AsyncShuttleWithdrawArgs;
 pub use update_stealth_pool::UpdateStealthPoolArgs;

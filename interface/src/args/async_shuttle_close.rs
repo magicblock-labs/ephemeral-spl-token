@@ -1,45 +1,26 @@
 use solana_address::Address;
-use wheels::{layout::Decodable as _, variable_offset_layout, DataLayoutError};
+use wheels::enum_layout;
+#[allow(unused_imports)]
+use wheels::fixed_offset_layout;
 
-#[variable_offset_layout(buffer_offset = any)]
-pub struct IndexedCloseArgs {
-    pub escrow_index: u8,
-}
-
-#[variable_offset_layout(buffer_offset = any)]
-pub struct SponsoredCloseArgs {
-    pub validator: Address,
-}
-
-#[variable_offset_layout(buffer_offset = any)]
-pub struct IndexedStashCloseArgs {
-    pub escrow_index: u8,
-    pub user: Address,
-    pub stash_bump: u8,
-}
-
-pub enum AsyncShuttleCloseArgs<'a> {
+#[enum_layout(buffer_offset = any, discriminator = len)]
+pub enum AsyncShuttleCloseArgs {
     Plain,
-    Indexed(IndexedCloseArgsView<'a>),
-    Sponsored(SponsoredCloseArgsView<'a>),
-    Stash(IndexedStashCloseArgsView<'a>),
-}
 
-impl<'a> AsyncShuttleCloseArgs<'a> {
-    /// The payload length selects the close format after the instruction discriminator.
-    // If two layouts share a DATA_LEN, the first match arm would decode both.
-    // Treat the unreachable arm as a build error to catch that collision.
-    #[deny(
-        unreachable_patterns,
-        reason = "each payload length must select exactly one close format"
-    )]
-    pub fn decode(data: &'a [u8]) -> Result<Self, DataLayoutError> {
-        match data.len() {
-            0 => Ok(Self::Plain),
-            IndexedCloseArgs::DATA_LEN => IndexedCloseArgs::decode(data).map(Self::Indexed),
-            SponsoredCloseArgs::DATA_LEN => SponsoredCloseArgs::decode(data).map(Self::Sponsored),
-            IndexedStashCloseArgs::DATA_LEN => IndexedStashCloseArgs::decode(data).map(Self::Stash),
-            _ => Err(DataLayoutError::InvalidDataLength),
-        }
-    }
+    #[fixed_offset_layout]
+    Indexed {
+        escrow_index: u8,
+    },
+
+    #[fixed_offset_layout]
+    Sponsored {
+        validator: Address,
+    },
+
+    #[fixed_offset_layout]
+    Stash {
+        escrow_index: u8,
+        user: Address,
+        stash_bump: u8,
+    },
 }

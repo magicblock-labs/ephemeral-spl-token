@@ -1,6 +1,6 @@
 use ephemeral_rollups_pinocchio::intent_bundle::{ActionArgs, CallHandler, MagicIntentBundleBuilder, ShortAccountMeta};
 use ephemeral_spl_interface::{
-    args::AsyncShuttleCloseArgs,
+    args::{AsyncShuttleCloseArgs, AsyncShuttleCloseArgsView},
     require, require_eq_keys, require_n_accounts,
     state::{load_initialized, shuttle_ephemeral_ata::ShuttleMetadata},
 };
@@ -8,6 +8,7 @@ use pinocchio::{error::ProgramError, AccountView, ProgramResult};
 use pinocchio_system::ID as SYSTEM_PROGRAM_ID;
 use solana_address::{address_eq, Address};
 use spl_token_interface::ID as SPL_TOKEN_PROGRAM_ID;
+use wheels::layout::Decodable as _;
 
 use crate::{
     instruction::ESplInternalInstruction,
@@ -61,13 +62,15 @@ pub(crate) fn process_async_shuttle_close(accounts: &[AccountView], instruction_
 
     let args = AsyncShuttleCloseArgs::decode(instruction_data).map_err(|_| ProgramError::InvalidInstructionData)?;
     let (escrow_index, indexed_stash, fee) = match args {
-        AsyncShuttleCloseArgs::Plain => (DEFAULT_ESCROW_INDEX, None, None),
-        AsyncShuttleCloseArgs::Indexed(args) => (args.escrow_index(), None, None),
-        AsyncShuttleCloseArgs::Sponsored(args) => {
+        AsyncShuttleCloseArgsView::Plain => (DEFAULT_ESCROW_INDEX, None, None),
+        AsyncShuttleCloseArgsView::Indexed(args) => (args.escrow_index(), None, None),
+        AsyncShuttleCloseArgsView::Sponsored(args) => {
             let fee = SponsoredClose::parse(accounts, *args.validator())?;
             (DEFAULT_ESCROW_INDEX, None, Some(fee))
         }
-        AsyncShuttleCloseArgs::Stash(args) => (args.escrow_index(), Some(args.bytes()), None),
+        AsyncShuttleCloseArgsView::Stash(args) => {
+            (args.escrow_index(), Some(args.bytes()), None)
+        }
     };
     if indexed_stash.is_some() && accounts.len() == 11 {
         require_eq_keys!(accounts[9].address(), executor.address(), ProgramError::InvalidSeeds);
