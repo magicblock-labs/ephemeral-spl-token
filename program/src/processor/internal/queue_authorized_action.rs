@@ -13,7 +13,6 @@ use pinocchio::{
 use pinocchio_system::ID as SYSTEM_PROGRAM_ID;
 use solana_address::{address_eq, Address};
 use spl_token_interface::ID as SPL_TOKEN_PROGRAM_ID;
-use wheels::layout::Encodable as _;
 
 use crate::processor::{
     internal,

@@ -1,5 +1,6 @@
 use ephemeral_rollups_pinocchio::intent_bundle::{ActionArgs, CallHandler, MagicIntentBundleBuilder, ShortAccountMeta};
 use ephemeral_spl_interface::{
+    args::{AsyncShuttleCloseArgs, AsyncShuttleCloseArgsView},
     require, require_eq_keys, require_n_accounts,
     state::{load_initialized, shuttle_ephemeral_ata::ShuttleMetadata},
 };
@@ -7,6 +8,7 @@ use pinocchio::{error::ProgramError, AccountView, ProgramResult};
 use pinocchio_system::ID as SYSTEM_PROGRAM_ID;
 use solana_address::{address_eq, Address};
 use spl_token_interface::ID as SPL_TOKEN_PROGRAM_ID;
+use wheels::layout::Decodable as _;
 
 use crate::{
     instruction::ESplInternalInstruction,
@@ -19,12 +21,6 @@ use crate::{
 const INTENT_BUNDLE_DATA_BUF_SIZE: usize = 1536;
 const CLOSE_SHUTTLE_ATA_COMPUTE_UNITS: u32 = 100_000;
 const CLOSE_SHUTTLE_ATA_NATIVE_COMPUTE_UNITS: u32 = 140_000;
-const CLOSE_STASH_DATA_LEN: usize = 33;
-
-struct CloseStashForward {
-    user: [u8; 32],
-    stash_bump: u8,
-}
 
 ///
 /// Executes on:
@@ -64,14 +60,19 @@ pub(crate) fn process_async_shuttle_close(accounts: &[AccountView], instruction_
         magic_program,
     ] = require_n_accounts!(head_accounts, 9);
 
-    let (escrow_index, close_stash_seeds, fee) = if let Ok(validator) = Address::try_from(instruction_data) {
-        let fee = SponsoredClose::parse(accounts, validator)?;
-        (DEFAULT_ESCROW_INDEX, None, Some(fee))
-    } else {
-        let (escrow_index, stash) = parse_instruction_data(instruction_data)?;
-        (escrow_index, stash, None)
+    let args = AsyncShuttleCloseArgs::decode(instruction_data).map_err(|_| ProgramError::InvalidInstructionData)?;
+    let (escrow_index, indexed_stash, fee) = match args {
+        AsyncShuttleCloseArgsView::Plain => (DEFAULT_ESCROW_INDEX, None, None),
+        AsyncShuttleCloseArgsView::Indexed(args) => (args.escrow_index(), None, None),
+        AsyncShuttleCloseArgsView::Sponsored(args) => {
+            let fee = SponsoredClose::parse(accounts, *args.validator())?;
+            (DEFAULT_ESCROW_INDEX, None, Some(fee))
+        }
+        AsyncShuttleCloseArgsView::Stash(args) => {
+            (args.escrow_index(), Some(args.bytes()), None)
+        }
     };
-    if close_stash_seeds.is_some() && accounts.len() == 11 {
+    if indexed_stash.is_some() && accounts.len() == 11 {
         require_eq_keys!(accounts[9].address(), executor.address(), ProgramError::InvalidSeeds);
         require_eq_keys!(
             accounts[10].address(),
@@ -79,7 +80,6 @@ pub(crate) fn process_async_shuttle_close(accounts: &[AccountView], instruction_
             ProgramError::InvalidSeeds
         );
     }
-    let close_stash = close_stash_seeds.map(|(user, stash_bump)| CloseStashForward { user, stash_bump });
 
     // TODO (snawaz):  unauthorized third-party cleanup/cancellation is possible.
     //
@@ -147,29 +147,11 @@ pub(crate) fn process_async_shuttle_close(accounts: &[AccountView], instruction_
         magic_context,
         magic_program,
         escrow_index,
-        close_stash.as_ref(),
+        indexed_stash.unwrap_or(core::slice::from_ref(&escrow_index)),
         &shuttle.owner,
         deliver_native,
         fee,
     )
-}
-
-#[inline(always)]
-fn parse_instruction_data(instruction_data: &[u8]) -> Result<(u8, Option<([u8; 32], u8)>), ProgramError> {
-    let (escrow_index, tail) = match instruction_data.split_first() {
-        None => (DEFAULT_ESCROW_INDEX, &[][..]),
-        Some((first, rest)) => (*first, rest),
-    };
-    let close_stash = match tail.len() {
-        0 => None,
-        n if n == CLOSE_STASH_DATA_LEN => {
-            let mut user = [0u8; 32];
-            user.copy_from_slice(&tail[0..32]);
-            Some((user, tail[32]))
-        }
-        _ => return Err(ProgramError::InvalidInstructionData),
-    };
-    Ok((escrow_index, close_stash))
 }
 
 #[inline(never)]
@@ -186,18 +168,14 @@ fn schedule_shuttle_close_after_undelegate(
     magic_context: &AccountView,
     magic_program: &AccountView,
     escrow_index: u8,
-    close_stash: Option<&CloseStashForward>,
+    settlement_args: &[u8],
     owner: &Address,
     deliver_native: bool,
     fee: Option<SponsoredClose<'_>>,
 ) -> ProgramResult {
     let (vault_info, _) = Address::find_program_address(&[mint.as_ref()], &crate::ID);
     let vault_token_info = get_associated_token_address(&vault_info, mint, token_program_info.address());
-    let mut close_handler_data = ESplInternalInstruction::SettleAndCloseShuttleIntent.with_data(&[escrow_index]);
-    if let Some(close) = close_stash {
-        close_handler_data.extend_from_slice(&close.user);
-        close_handler_data.push(close.stash_bump);
-    }
+    let close_handler_data = ESplInternalInstruction::SettleAndCloseShuttleIntent.with_data(settlement_args);
     let mut close_handler_accounts = alloc::vec![
         ShortAccountMeta {
             pubkey: *rent_reimbursement.address(),
