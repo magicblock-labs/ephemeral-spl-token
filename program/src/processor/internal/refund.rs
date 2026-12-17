@@ -4,12 +4,15 @@ use ephemeral_rollups_pinocchio::{
     pda::magic_fee_vault_pda_from_validator,
 };
 use ephemeral_spl_interface::{
-    debug_log, error::EphemeralSplError, args::ExecuteQueuedTransferArgs, require, require_eq_keys,
-    require_owned_by, state::transfer_queue::queue_views_checked,
+    args::{ExecuteQueuedTransferArgs, RefundOnFailureArgs},
+    debug_log,
+    error::EphemeralSplError,
+    require, require_eq_keys, require_owned_by,
+    state::transfer_queue::queue_views_checked,
 };
 use pinocchio::{error::ProgramError, AccountView, ProgramResult};
 use solana_address::Address;
-use wheels::{layout::Encodable as _, variable_offset_layout};
+use wheels::layout::Encodable as _;
 
 use crate::{
     instruction::ESplInternalInstruction,
@@ -152,14 +155,6 @@ pub(crate) fn schedule_refund_on_failure(
         },
         &[refund_action],
     )
-}
-
-#[variable_offset_layout(buffer_offset = any)]
-pub(crate) struct RefundOnFailureArgs {
-    /// Amount to be refunded
-    pub amount: u64,
-    /// Remaining retry attempts; when 0 the callback gives up
-    pub retries_left: u8,
 }
 
 fn create_callback_accounts(

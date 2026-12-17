@@ -1,4 +1,7 @@
 use ephemeral_spl_interface::{
+    args::{
+        SettleAndCloseShuttleIntentArgs, SettleAndCloseShuttleIntentArgsStashView, SettleAndCloseShuttleIntentArgsView,
+    },
     require, require_eq_keys, require_n_accounts, require_some,
     state::{
         ephemeral_ata::{read_ephemeral_ata_compat, EphemeralAta},
@@ -17,6 +20,7 @@ use pinocchio_system::{instructions::Transfer, ID as SYSTEM_PROGRAM_ID};
 use pinocchio_token_2022::instructions::{CloseAccount, TransferChecked};
 use solana_address::{address_eq, Address};
 use spl_token_interface::ID as SPL_TOKEN_PROGRAM_ID;
+use wheels::layout::Decodable as _;
 
 use crate::processor::internal::{
     get_associated_token_address, read_mint_decimals,
@@ -26,8 +30,6 @@ use crate::processor::internal::{
     validate_token_account,
 };
 const DLP_EPHEMERAL_BALANCE_TAG: &[u8] = b"balance";
-
-const CLOSE_STASH_DATA_LEN: usize = 33;
 
 ///
 /// Executes on:
@@ -69,7 +71,12 @@ pub fn process_close_shuttle_ata_intent(accounts: &[AccountView], instruction_da
         _ => return Err(ProgramError::NotEnoughAccountKeys),
     };
 
-    let (escrow_index, close_stash_seeds) = parse_close_shuttle_intent_data(instruction_data)?;
+    let args =
+        SettleAndCloseShuttleIntentArgs::decode(instruction_data).map_err(|_| ProgramError::InvalidInstructionData)?;
+    let (escrow_index, stash) = match args {
+        SettleAndCloseShuttleIntentArgsView::Indexed(args) => (args.escrow_index(), None),
+        SettleAndCloseShuttleIntentArgsView::Stash(args) => (args.escrow_index(), Some(args)),
+    };
 
     require_eq_keys!(source_program.address(), &crate::ID, ProgramError::IncorrectAuthority);
 
@@ -88,26 +95,14 @@ pub fn process_close_shuttle_ata_intent(accounts: &[AccountView], instruction_da
 
     settle_and_close_shuttle_accounts(
         head_accounts,
-        close_stash_seeds.map(|(user, stash_bump)| (escrow_authority, user, stash_bump)),
+        stash.map(|args| (escrow_authority, args)),
         native_accounts,
     )
 }
 
-fn parse_close_shuttle_intent_data(instruction_data: &[u8]) -> Result<(u8, Option<([u8; 32], u8)>), ProgramError> {
-    match instruction_data.len() {
-        1 => Ok((instruction_data[0], None)),
-        n if n == 1 + CLOSE_STASH_DATA_LEN => {
-            let mut user = [0u8; 32];
-            user.copy_from_slice(&instruction_data[1..33]);
-            Ok((instruction_data[0], Some((user, instruction_data[33]))))
-        }
-        _ => Err(ProgramError::InvalidInstructionData),
-    }
-}
-
 pub(crate) fn settle_and_close_shuttle_accounts(
     head_accounts: &[AccountView],
-    close_stash: Option<(&AccountView, [u8; 32], u8)>,
+    close_stash: Option<(&AccountView, SettleAndCloseShuttleIntentArgsStashView<'_>)>,
     native_accounts: Option<&[AccountView]>,
 ) -> ProgramResult {
     let [
@@ -267,15 +262,15 @@ pub(crate) fn settle_and_close_shuttle_accounts(
         )?;
     }
 
-    if let Some((stash_pda_info, user, stash_bump)) = close_stash {
+    if let Some((stash_pda_info, args)) = close_stash {
         close_empty_stash_after_settlement(
             stash_pda_info,
             rent_reimbursement_info,
             destination_token_info,
             mint_info,
             token_program_info,
-            &user,
-            stash_bump,
+            args.user(),
+            args.stash_bump(),
         )?;
     }
 
@@ -374,14 +369,12 @@ fn close_empty_stash_after_settlement(
     destination_token_info: &AccountView,
     mint_info: &AccountView,
     token_program_info: &AccountView,
-    user: &[u8; 32],
+    user: &Address,
     stash_bump: u8,
 ) -> ProgramResult {
     require_eq_keys!(rent_pda_info.address(), &RENT_PDA, ProgramError::InvalidSeeds);
 
-    let user_address = Address::new_from_array(*user);
-
-    let derived_stash_pda = StashPda::derive_pda(&user_address, mint_info.address(), stash_bump)?;
+    let derived_stash_pda = StashPda::derive_pda(user, mint_info.address(), stash_bump)?;
     require_eq_keys!(&derived_stash_pda, stash_pda_info.address(), ProgramError::InvalidSeeds);
 
     let expected_stash_ata = get_associated_token_address(
@@ -404,7 +397,7 @@ fn close_empty_stash_after_settlement(
     require!(token_account.amount() == 0, ProgramError::InvalidArgument);
 
     let bump_seed = [stash_bump];
-    let stash_signer_seeds = StashPda::signer_seeds(&user_address, mint_info.address(), &bump_seed);
+    let stash_signer_seeds = StashPda::signer_seeds(user, mint_info.address(), &bump_seed);
     let stash_signer = Signer::from(&stash_signer_seeds);
 
     CloseAccount {

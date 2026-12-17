@@ -7,9 +7,8 @@ use ephemeral_rollups_pinocchio::{
     intent_bundle::{ActionArgs, ActionCallback, CallHandler, ShortAccountMeta},
 };
 use ephemeral_spl_interface::{
-    debug_log,
-    args::ExecuteQueuedTransferArgs,
-    require, require_eq_keys, require_n_accounts,
+    args::{ExecuteQueuedTransferArgs, MarkTransferQueueRefillPendingArgs, TransferCallbackArgs},
+    debug_log, require, require_eq_keys, require_n_accounts,
     state::transfer_queue::{
         queue_peek_from_data, queue_pop_from_data, queue_views_checked, QueuedTransfer,
         QUEUED_TRANSFER_FLAG_NO_RECEIPT_PERMISSION, QUEUE_SEED,
@@ -28,7 +27,7 @@ use crate::{
     instruction::ESplInternalInstruction,
     processor::internal::{
         get_associated_token_address,
-        group_receipt::{derive_group_receipt_id, TransferCallbackArgs},
+        group_receipt::derive_group_receipt_id,
         queue_authorized_action::{
             invoke_standalone_action, IntentBundleAccounts, QueueSignerState, QueuedTransferActionBuilder,
             EXECUTE_READY_QUEUED_TRANSFER_ESCROW_INDEX,
@@ -151,8 +150,10 @@ fn try_schedule_queue_refill(
         return Ok(false);
     }
 
-    let refill_data = ESplInternalInstruction::MarkTransferQueueRefillPending
-        .with_data(&[MARK_TRANSFER_QUEUE_REFILL_PENDING_ESCROW_INDEX]);
+    let refill_data =
+        ESplInternalInstruction::MarkTransferQueueRefillPending.with(&MarkTransferQueueRefillPendingArgs {
+            escrow_index: MARK_TRANSFER_QUEUE_REFILL_PENDING_ESCROW_INDEX,
+        })?;
     let refill_accounts = [
         ShortAccountMeta {
             pubkey: RENT_PDA,

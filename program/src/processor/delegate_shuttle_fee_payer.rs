@@ -1,10 +1,11 @@
 use ephemeral_rollups_pinocchio::{instruction::DelegateAccountCpiBuilder, types::DelegateConfig};
-use ephemeral_spl_interface::{require, require_eq_keys};
+use ephemeral_spl_interface::{args::DelegateShuttleFeePayerArgs, require, require_eq_keys};
 use pinocchio::{
     error::ProgramError,
     sysvars::{rent::Rent, Sysvar},
-    AccountView, Address, ProgramResult,
+    AccountView, ProgramResult,
 };
+use wheels::layout::Decodable as _;
 
 use crate::processor::internal::shuttle_fee::{fee_payer, FEE_PAYER_SEED};
 
@@ -14,8 +15,9 @@ pub(crate) fn process_delegate_shuttle_fee_payer(accounts: &[AccountView], data:
     let [operator, payer, owner_program, buffer, record, metadata, dlp, system] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
-    let validator = Address::new_from_array(data.try_into().map_err(|_| ProgramError::InvalidInstructionData)?);
-    let (expected, bump) = fee_payer(&validator);
+    let args = DelegateShuttleFeePayerArgs::decode(data).map_err(|_| ProgramError::InvalidInstructionData)?;
+    let validator = args.validator();
+    let (expected, bump) = fee_payer(validator);
     require_eq_keys!(payer.address(), &expected, ProgramError::InvalidSeeds);
     require_eq_keys!(owner_program.address(), &crate::ID, ProgramError::IncorrectProgramId);
     require_eq_keys!(
@@ -42,7 +44,7 @@ pub(crate) fn process_delegate_shuttle_fee_payer(accounts: &[AccountView], data:
         .seeds(&[FEE_PAYER_SEED, validator.as_ref()])
         .bump(bump)
         .config(DelegateConfig {
-            validator: Some(validator),
+            validator: Some(*validator),
             ..DelegateConfig::default()
         })
         .invoke_with_any_validator()

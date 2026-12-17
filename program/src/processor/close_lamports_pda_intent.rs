@@ -1,10 +1,13 @@
-use ephemeral_spl_interface::{require, require_eq_keys, require_n_accounts_with_ignored};
+use ephemeral_spl_interface::{
+    args::CloseLamportsPdaIntentArgs, require, require_eq_keys, require_n_accounts_with_ignored,
+};
 use pinocchio::{
     error::ProgramError,
     sysvars::{rent::Rent, Sysvar},
     AccountView, ProgramResult,
 };
 use solana_address::Address;
+use wheels::layout::Decodable as _;
 
 use crate::processor::internal::{lamports_pda::derive_lamports_pda, rent_pda::RENT_PDA};
 
@@ -33,7 +36,8 @@ pub fn process_close_lamports_pda_intent(accounts: &[AccountView], instruction_d
         destination_info,
     ] = require_n_accounts_with_ignored!(accounts, 4);
 
-    let (escrow_index, salt) = parse_escrow_index_and_salt(instruction_data)?;
+    let args =
+        CloseLamportsPdaIntentArgs::decode(instruction_data).map_err(|_| ProgramError::InvalidInstructionData)?;
     require!(accounts.len() >= 6, ProgramError::NotEnoughAccountKeys);
 
     let escrow_authority = &accounts[accounts.len() - 2];
@@ -49,7 +53,7 @@ pub fn process_close_lamports_pda_intent(accounts: &[AccountView], instruction_d
         ProgramError::InvalidAccountOwner
     );
 
-    let escrow_index_seed = [escrow_index];
+    let escrow_index_seed = [args.escrow_index()];
     let (expected_escrow, _) = Address::find_program_address(
         &[
             DLP_EPHEMERAL_BALANCE_TAG,
@@ -66,7 +70,7 @@ pub fn process_close_lamports_pda_intent(accounts: &[AccountView], instruction_d
         ProgramError::InvalidAccountData
     );
 
-    let (derived_lamports_pda, _) = derive_lamports_pda(payer_info.address(), destination_info.address(), &salt);
+    let (derived_lamports_pda, _) = derive_lamports_pda(payer_info.address(), destination_info.address(), args.salt());
     require_eq_keys!(
         &derived_lamports_pda,
         lamports_pda_info.address(),
@@ -79,14 +83,6 @@ pub fn process_close_lamports_pda_intent(accounts: &[AccountView], instruction_d
     );
 
     close_program_account_to_recipient(lamports_pda_info, rent_pda_info)
-}
-
-fn parse_escrow_index_and_salt(instruction_data: &[u8]) -> Result<(u8, [u8; 32]), ProgramError> {
-    require!(instruction_data.len() == 33, ProgramError::InvalidInstructionData);
-
-    let mut salt = [0u8; 32];
-    salt.copy_from_slice(&instruction_data[1..]);
-    Ok((instruction_data[0], salt))
 }
 
 fn close_program_account_to_recipient(account: &AccountView, recipient: &AccountView) -> ProgramResult {

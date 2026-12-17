@@ -1,4 +1,5 @@
 use ephemeral_spl_interface::{
+    args::{TransferCallbackArgs, TransferCallbackArgsView},
     debug_log, require, require_eq_keys, require_n_accounts, require_owned_by,
     state::{
         group_receipt::{GroupReceipt, TransferReceipt},
@@ -12,7 +13,7 @@ use wheels::layout::Decodable as _;
 use crate::processor::internal::group_receipt_log;
 use crate::processor::internal::{
     callbacks::MagicResponseView,
-    group_receipt::{derive_group_receipt_id, TransferCallbackArgs, TransferCallbackArgsView},
+    group_receipt::derive_group_receipt_id,
     group_receipt_close,
     refund::{schedule_refund_on_failure, RefundOnFailureAccounts, MAX_REFUND_RETRIES},
     GroupReceiptAccounts, GroupReceiptPermissionAccounts, CALLBACK_SIGNER,
@@ -93,7 +94,7 @@ pub fn process_execute_transfer_callback(accounts: &[AccountView], instruction_d
     validate_common(callback_signer, queue_info, mint, header)?;
 
     let response = MagicResponseView::deserialize(instruction_data)?;
-    let args = TransferCallbackArgs::decode(response.data)?;
+    let args = TransferCallbackArgs::decode(response.data())?;
 
     // Handles group receipt flow
     handle_group_receipt(
@@ -108,11 +109,11 @@ pub fn process_execute_transfer_callback(accounts: &[AccountView], instruction_d
     )?;
 
     // Handles refunds
-    if !response.ok {
+    if !response.ok() {
         #[cfg(feature = "logging")]
         {
             use alloc::string::ToString;
-            if let Some(signature) = response.signature {
+            if let Some(signature) = response.signature() {
                 pinocchio_log::log!(
                     "Failed to transfer: {}, signature: {}",
                     args.amount(),
@@ -209,9 +210,9 @@ fn handle_group_receipt<'a>(
 
     group_receipt
         .record_transfer(TransferReceipt::new(
-            response.signature.copied(),
+            response.signature().copied(),
             args.amount(),
-            response.ok,
+            response.ok(),
         ))
         .map_err(|_| ProgramError::InvalidInstructionData)?;
 

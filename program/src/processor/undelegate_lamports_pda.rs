@@ -1,10 +1,14 @@
 use ephemeral_rollups_pinocchio::intent_bundle::{ActionArgs, CallHandler, MagicIntentBundleBuilder, ShortAccountMeta};
-use ephemeral_spl_interface::{require, require_eq_keys, require_n_accounts};
+use ephemeral_spl_interface::{
+    args::{CloseLamportsPdaIntentArgs, UndelegateLamportsPdaArgs},
+    require, require_eq_keys, require_n_accounts,
+};
 use pinocchio::{
     error::ProgramError,
     sysvars::{rent::Rent, Sysvar},
     AccountView, ProgramResult,
 };
+use wheels::layout::Decodable as _;
 
 use crate::{instruction::ESplInternalInstruction, processor::internal::lamports_pda::derive_lamports_pda};
 
@@ -37,7 +41,7 @@ pub fn process_undelegate_lamports_pda(accounts: &[AccountView], instruction_dat
         magic_program,
     ] = require_n_accounts!(accounts, 6);
 
-    let salt = parse_salt(instruction_data)?;
+    let args = UndelegateLamportsPdaArgs::decode(instruction_data).map_err(|_| ProgramError::InvalidInstructionData)?;
 
     require!(payer_info.is_signer(), ProgramError::MissingRequiredSignature);
     require!(
@@ -47,7 +51,7 @@ pub fn process_undelegate_lamports_pda(accounts: &[AccountView], instruction_dat
 
     require!(lamports_pda_info.data_len() == 0, ProgramError::InvalidAccountData);
 
-    let (derived_lamports_pda, _) = derive_lamports_pda(payer_info.address(), destination_info.address(), &salt);
+    let (derived_lamports_pda, _) = derive_lamports_pda(payer_info.address(), destination_info.address(), args.salt());
     require_eq_keys!(
         &derived_lamports_pda,
         lamports_pda_info.address(),
@@ -59,7 +63,10 @@ pub fn process_undelegate_lamports_pda(accounts: &[AccountView], instruction_dat
         ProgramError::InvalidArgument
     );
 
-    let close_handler_data = close_lamports_handler_data(DEFAULT_ESCROW_INDEX, &salt);
+    let close_handler_data = ESplInternalInstruction::CloseLamportsPdaIntent.with(&CloseLamportsPdaIntentArgs {
+        escrow_index: DEFAULT_ESCROW_INDEX,
+        salt: *args.salt(),
+    })?;
     let close_handler_accounts = [
         ShortAccountMeta {
             pubkey: *rent_pda_info.address(),
@@ -93,19 +100,4 @@ pub fn process_undelegate_lamports_pda(accounts: &[AccountView], instruction_dat
         .commit_and_undelegate(&committed_accounts)
         .add_post_undelegate_actions(&close_handler)
         .build_and_invoke(&mut intent_bundle_data)
-}
-
-fn close_lamports_handler_data(escrow_index: u8, salt: &[u8; 32]) -> alloc::vec::Vec<u8> {
-    let mut payload = [0u8; 33];
-    payload[0] = escrow_index;
-    payload[1..].copy_from_slice(salt);
-    ESplInternalInstruction::CloseLamportsPdaIntent.with_data(&payload)
-}
-
-fn parse_salt(instruction_data: &[u8]) -> Result<[u8; 32], ProgramError> {
-    require!(instruction_data.len() == 32, ProgramError::InvalidInstructionData);
-
-    let mut salt = [0u8; 32];
-    salt.copy_from_slice(instruction_data);
-    Ok(salt)
 }

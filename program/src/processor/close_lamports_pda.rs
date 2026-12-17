@@ -1,9 +1,10 @@
-use ephemeral_spl_interface::{require, require_eq_keys, require_n_accounts};
+use ephemeral_spl_interface::{args::CloseLamportsPdaArgs, require, require_eq_keys, require_n_accounts};
 use pinocchio::{
     error::ProgramError,
     sysvars::{rent::Rent, Sysvar},
     AccountView, ProgramResult,
 };
+use wheels::layout::Decodable as _;
 
 use crate::processor::internal::{lamports_pda::derive_lamports_pda, transfer_queue_refill::validate_rent_pda};
 
@@ -37,9 +38,7 @@ pub fn process_close_lamports_pda(accounts: &[AccountView], instruction_data: &[
         destination_info,
     ] = require_n_accounts!(accounts, 4);
 
-    let salt: &[u8; 32] = instruction_data
-        .try_into()
-        .map_err(|_| ProgramError::InvalidInstructionData)?;
+    let args = CloseLamportsPdaArgs::decode(instruction_data).map_err(|_| ProgramError::InvalidInstructionData)?;
 
     validate_rent_pda(rent_pda_info)?;
     require!(
@@ -48,7 +47,7 @@ pub fn process_close_lamports_pda(accounts: &[AccountView], instruction_data: &[
     );
     require!(lamports_pda_info.data_len() == 0, ProgramError::InvalidAccountData);
 
-    let (derived_lamports_pda, _) = derive_lamports_pda(payer_info.address(), destination_info.address(), salt);
+    let (derived_lamports_pda, _) = derive_lamports_pda(payer_info.address(), destination_info.address(), args.salt());
     require_eq_keys!(
         &derived_lamports_pda,
         lamports_pda_info.address(),

@@ -1,5 +1,4 @@
 use solana_address::Address;
-use wheels::variable_offset_layout;
 
 pub(crate) const GROUP_RECEIPT_SEED: &[u8] = b"group-receipt";
 
@@ -13,14 +12,4 @@ pub(crate) fn derive_group_receipt_id(queue_address: &Address, source: &Address,
         ],
         &crate::ID,
     )
-}
-
-#[variable_offset_layout(buffer_offset = any)]
-pub(crate) struct TransferCallbackArgs {
-    /// Amount was transferred in action
-    pub amount: u64,
-    /// Group ID of a transfer
-    pub group_id: u32,
-    // Flags
-    pub flag: u8,
 }
