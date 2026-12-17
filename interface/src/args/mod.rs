@@ -51,7 +51,10 @@ pub use mark_transfer_queue_refill_pending::MarkTransferQueueRefillPendingArgs;
 pub use refund_on_failure_callback::RefundOnFailureArgs;
 pub use reset_ephemeral_ata_permission::ResetEphemeralAtaPermissionArgs;
 pub use schedule_private_transfer::SchedulePrivateTransferArgs;
-pub use settle_and_close_shuttle_intent::SettleAndCloseShuttleIntentArgs;
+pub use settle_and_close_shuttle_intent::{
+    SettleAndCloseShuttleIntentArgs, SettleAndCloseShuttleIntentArgsStashView,
+    SettleAndCloseShuttleIntentArgsView,
+};
 pub use async_lamports_transfer::AsyncLamportsTransferArgs;
 pub use async_queued_private_transfer::{CloseStashArgs, CloseStashArgsView, AsyncQueuedPrivateTransferArgs};
 pub use async_shuttle_close::{AsyncShuttleCloseArgs, AsyncShuttleCloseArgsView};

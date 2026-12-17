@@ -1,5 +1,7 @@
 use ephemeral_spl_interface::{
-    args::{async_shuttle_close::IndexedStashCloseArgsView, SettleAndCloseShuttleIntentArgs},
+    args::{
+        SettleAndCloseShuttleIntentArgs, SettleAndCloseShuttleIntentArgsStashView, SettleAndCloseShuttleIntentArgsView,
+    },
     require, require_eq_keys, require_n_accounts, require_some,
     state::{
         ephemeral_ata::{read_ephemeral_ata_compat, EphemeralAta},
@@ -18,6 +20,7 @@ use pinocchio_system::{instructions::Transfer, ID as SYSTEM_PROGRAM_ID};
 use pinocchio_token_2022::instructions::{CloseAccount, TransferChecked};
 use solana_address::{address_eq, Address};
 use spl_token_interface::ID as SPL_TOKEN_PROGRAM_ID;
+use wheels::layout::Decodable as _;
 
 use crate::processor::internal::{
     get_associated_token_address, read_mint_decimals,
@@ -71,8 +74,8 @@ pub fn process_close_shuttle_ata_intent(accounts: &[AccountView], instruction_da
     let args =
         SettleAndCloseShuttleIntentArgs::decode(instruction_data).map_err(|_| ProgramError::InvalidInstructionData)?;
     let (escrow_index, stash) = match args {
-        SettleAndCloseShuttleIntentArgs::Indexed(args) => (args.escrow_index(), None),
-        SettleAndCloseShuttleIntentArgs::Stash(args) => (args.escrow_index(), Some(args)),
+        SettleAndCloseShuttleIntentArgsView::Indexed(args) => (args.escrow_index(), None),
+        SettleAndCloseShuttleIntentArgsView::Stash(args) => (args.escrow_index(), Some(args)),
     };
 
     require_eq_keys!(source_program.address(), &crate::ID, ProgramError::IncorrectAuthority);
@@ -99,7 +102,7 @@ pub fn process_close_shuttle_ata_intent(accounts: &[AccountView], instruction_da
 
 pub(crate) fn settle_and_close_shuttle_accounts(
     head_accounts: &[AccountView],
-    close_stash: Option<(&AccountView, IndexedStashCloseArgsView<'_>)>,
+    close_stash: Option<(&AccountView, SettleAndCloseShuttleIntentArgsStashView<'_>)>,
     native_accounts: Option<&[AccountView]>,
 ) -> ProgramResult {
     let [
