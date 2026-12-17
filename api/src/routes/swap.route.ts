@@ -19,7 +19,7 @@ import { getEnv, type AppBindings } from "../env";
 import { openApiDefaultHook } from "../lib/create-app";
 import { ApiError, errorResponseSchema } from "../lib/errors";
 import { jsonContent, jsonContentRequired } from "../lib/openapi";
-import { ASSOCIATED_TOKEN_PROGRAM_ID, TOKEN_PROGRAM_ID } from "../lib/solana";
+import { ASSOCIATED_TOKEN_PROGRAM_ID, getConfiguredGaslessSponsorPublicKey, TOKEN_PROGRAM_ID } from "../lib/solana";
 import { instructionVersionSchema, optionalBooleanSchema, optionalIntegerSchema, positiveSlippageSchema, prioritizationFeeLamportsSchema, privateTransferDiagnosticSchema, quoteRoutePlanSchema, swapModeSchema, unsignedIntegerStringSchema } from "../schema";
 import {
   getCachedAddressLookupTables,
@@ -531,6 +531,23 @@ app.openapi(swapRoute, (async (c: Context<{ Bindings: AppBindings }>) => {
     valid: (target: "json") => SwapRequest;
   };
   const body = request.valid("json");
+  const configuredSponsor = getConfiguredGaslessSponsorPublicKey(c.env);
+  if (configuredSponsor) {
+    const sponsorAddress = configuredSponsor.toBase58();
+    const swapAccounts = [
+      body.userPublicKey,
+      body.payer,
+      body.destination,
+      body.validator,
+      body.feeAccount,
+      body.trackingAccount,
+      body.destinationTokenAccount,
+      body.nativeDestinationAccount,
+    ];
+    if (swapAccounts.includes(sponsorAddress)) {
+      throw new ApiError(400, "INVALID_SPONSOR_ACCOUNT", "Sponsor address cannot be used in transaction accounts");
+    }
+  }
 
   if (body.visibility !== "private") {
     return proxyPost(c, "swap", body);

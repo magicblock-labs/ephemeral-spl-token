@@ -9,7 +9,13 @@ import nacl from "tweetnacl";
 
 import type { AppEnv } from "../env";
 import { ApiError } from "../lib/errors";
-import { ASSOCIATED_TOKEN_PROGRAM_ID, resolveRpcConfig, TOKEN_PROGRAM_ID } from "../lib/solana";
+import {
+  assertNoSponsorAccount,
+  ASSOCIATED_TOKEN_PROGRAM_ID,
+  getConfiguredGaslessSponsorPublicKey,
+  resolveRpcConfig,
+  TOKEN_PROGRAM_ID,
+} from "../lib/solana";
 import type { PaymentCluster, PaymentTerms, PreparedPayment } from "./types";
 
 const USDC_MINTS = {
@@ -193,6 +199,7 @@ async function requireZeroFee(rpc: Connection, transaction: Transaction) {
 
 export async function preparePayment(env: AppEnv, terms: PaymentTerms): Promise<PreparedPayment> {
   const { payer, recipient, mint } = paymentAccounts(terms);
+  assertNoSponsorAccount(getConfiguredGaslessSponsorPublicKey(env), [payer, recipient]);
   const rpc = await paymentRpc(env, terms);
   const base = connection(rpc.config.baseRpcUrl);
   // Delegation records are public on the base chain. Private token balances are not read.

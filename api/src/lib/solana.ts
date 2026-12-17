@@ -293,8 +293,9 @@ function createClusterConfigError(cluster: string, missingVars: ClusterConfigEnv
   );
 }
 
-function getGaslessSponsorKeypair(env: AppEnv) {
-  if (!env.GASLESS_SPONSOR_SECRET_KEY) {
+function getGaslessSponsorKeypair(env: { GASLESS_SPONSOR_SECRET_KEY?: string }) {
+  const raw = env.GASLESS_SPONSOR_SECRET_KEY?.trim();
+  if (!raw) {
     throw new ApiError(
       503,
       "SPONSOR_UNAVAILABLE",
@@ -304,7 +305,7 @@ function getGaslessSponsorKeypair(env: AppEnv) {
 
   let secretKey: unknown;
   try {
-    secretKey = JSON.parse(env.GASLESS_SPONSOR_SECRET_KEY);
+    secretKey = JSON.parse(raw);
   } catch {
     throw new ApiError(
       500,
@@ -329,6 +330,36 @@ function getGaslessSponsorKeypair(env: AppEnv) {
       "CONFIG_ERROR",
       "GASLESS_SPONSOR_SECRET_KEY is not a valid Solana secret key",
     );
+  }
+}
+
+export function getConfiguredGaslessSponsorPublicKey(
+  env: { GASLESS_SPONSOR_SECRET_KEY?: string },
+): PublicKey | undefined {
+  if (!env.GASLESS_SPONSOR_SECRET_KEY?.trim()) {
+    return undefined;
+  }
+
+  try {
+    return getGaslessSponsorKeypair(env).publicKey;
+  } catch {
+    return undefined;
+  }
+}
+
+export function assertNoSponsorAccount(
+  sponsor: PublicKey | undefined,
+  accounts: Iterable<PublicKey | undefined>,
+  code = "INVALID_SPONSOR_ACCOUNT",
+) {
+  if (!sponsor) {
+    return;
+  }
+
+  for (const account of accounts) {
+    if (account?.equals(sponsor)) {
+      throw new ApiError(400, code, "Sponsor address cannot be used in transaction accounts");
+    }
   }
 }
 
@@ -1613,17 +1644,95 @@ function getRequiredSigners(feePayer: PublicKey, instructions: TransactionInstru
   return [...signers];
 }
 
-function isSupportedGaslessMint(cluster: RpcConfig["cluster"], mint: PublicKey) {
-  if (cluster === "custom") {
-    return true;
+// Instruction account indices where the gasless sponsor is permitted to sign as payer.
+const SPONSOR_PAYER_SIGNER_INDEX_BY_ESPL_DISCRIMINATOR = new Map<number, number>([
+  [0, 1], // InitializeEphemeralAta
+  [1, 1], // InitializeGlobalVault
+  [4, 0], // DelegateEphemeralAta
+  [6, 2], // CreateEphemeralAtaPermission
+  [11, 0], // InitializeShuttle
+  [12, 0], // InitializeTransferQueue
+  [13, 0], // DelegateShuttle
+  [24, 0], // AsyncShuttleTransfer
+  [25, 0], // AsyncQueuedPrivateTransfer
+  [26, 0], // AsyncShuttleWithdraw
+  [34, 0], // AsyncDirectPrivateTransfer
+  [36, 0], // EnsureMagicAtaDestination
+  [37, 0], // AsyncShuttleWithdrawWithFee
+]);
+
+function allowedSponsorSignerIndex(instruction: TransactionInstruction): number | undefined {
+  if (instruction.programId.equals(ASSOCIATED_TOKEN_PROGRAM_ID)) {
+    return instruction.data.length === 1 && instruction.data[0] === 1 ? 0 : undefined;
   }
 
+  if (instruction.programId.equals(EPHEMERAL_SPL_TOKEN_PROGRAM_ID) && instruction.data.length > 0) {
+    return SPONSOR_PAYER_SIGNER_INDEX_BY_ESPL_DISCRIMINATOR.get(instruction.data[0]!);
+  }
+
+  return undefined;
+}
+
+export function assertValidSponsorUsage(
+  feePayer: PublicKey,
+  instructions: TransactionInstruction[],
+  partialSigners: Keypair[],
+  configuredSponsor?: PublicKey,
+) {
+  const partialSignerKeys = new Set(partialSigners.map(signer => signer.publicKey.toBase58()));
+
+  if (configuredSponsor && !partialSignerKeys.has(configuredSponsor.toBase58())) {
+    if (
+      feePayer.equals(configuredSponsor)
+      || instructions.some(instruction => instruction.keys.some(key => key.pubkey.equals(configuredSponsor)))
+    ) {
+      throw new ApiError(
+        400,
+        "INVALID_SPONSOR_ACCOUNT",
+        "Sponsor address cannot be used in transaction accounts",
+      );
+    }
+  }
+
+  if (partialSigners.length === 0) {
+    return;
+  }
+
+  const requiredSigners = getRequiredSigners(feePayer, instructions);
+  if (requiredSigners.every(signer => partialSignerKeys.has(signer))) {
+    throw new ApiError(
+      400,
+      "INVALID_GASLESS_SIGNER",
+      "Sponsored transactions must require an external signer",
+    );
+  }
+
+  for (const instruction of instructions) {
+    const allowedIndex = allowedSponsorSignerIndex(instruction);
+    for (let index = 0; index < instruction.keys.length; index += 1) {
+      const key = instruction.keys[index]!;
+      if (partialSignerKeys.has(key.pubkey.toBase58()) && (!key.isSigner || index !== allowedIndex)) {
+        throw new ApiError(
+          400,
+          "INVALID_GASLESS_SIGNER",
+          "Sponsor can only appear as an instruction payer",
+        );
+      }
+    }
+  }
+}
+
+function isSupportedGaslessMint(cluster: RpcConfig["cluster"], mint: PublicKey) {
   const mintAddress = mint.toBase58();
   if (cluster === "devnet") {
     return mintAddress === DEFAULT_DEPOSIT_DEVNET_MINT;
   }
 
-  return mintAddress === DEFAULT_DEPOSIT_MINT || mintAddress === MAINNET_USDT_MINT;
+  if (cluster === "mainnet") {
+    return mintAddress === DEFAULT_DEPOSIT_MINT || mintAddress === MAINNET_USDT_MINT;
+  }
+
+  return false;
 }
 
 function resolveGaslessSponsorship(
@@ -1639,13 +1748,13 @@ function resolveGaslessSponsorship(
   if (requested === true) {
     const isWallet = PublicKey.isOnCurve(owner.toBuffer());
     const errorPrefix = `INVALID_GASLESS_${kind.toUpperCase()}`;
-    // Preserve the existing transfer behavior for PDA senders and custom RPCs.
+    // Preserve the existing transfer behavior for off-curve PDA senders.
     if (!isWallet && kind !== "transfer") {
       throw new ApiError(400, `${errorPrefix}_OWNER`, "gasless requires an on-curve wallet owner");
     }
     if (isWallet) {
-      if (kind !== "transfer" && config.cluster === "custom") {
-        throw new ApiError(400, `${errorPrefix}_CLUSTER`, "gasless deposits and withdrawals require a mainnet or devnet cluster");
+      if (config.cluster === "custom") {
+        throw new ApiError(400, `${errorPrefix}_CLUSTER`, "gasless requires a mainnet or devnet cluster");
       }
       if (!isSupportedGaslessMint(config.cluster, mint)) {
         throw new ApiError(400, `${errorPrefix}_MINT`, "gasless is supported only for approved stablecoin mints");
@@ -1658,6 +1767,9 @@ function resolveGaslessSponsorship(
         );
       }
       sponsor = getGaslessSponsorKeypair(env);
+      if (owner.equals(sponsor.publicKey)) {
+        throw new ApiError(400, `${errorPrefix}_OWNER`, "gasless owner cannot be the sponsor");
+      }
     }
   }
 
@@ -1766,6 +1878,7 @@ function collectLookupTableCandidateAddresses(instructions: TransactionInstructi
 }
 
 function serializeTransaction(
+  env: AppEnv,
   kind: TransactionResponse["kind"],
   sendTo: SendTarget,
   instructions: TransactionInstruction[],
@@ -1777,6 +1890,12 @@ function serializeTransaction(
   fees?: TransferFees,
   sendRpcEndpoint?: string,
 ): TransactionResponse {
+  assertValidSponsorUsage(
+    feePayer,
+    instructions,
+    partialSigners,
+    getConfiguredGaslessSponsorPublicKey(env),
+  );
   const transaction = createUnsignedTransaction(instructions, feePayer, blockhash);
   if (partialSigners.length > 0) {
     transaction.partialSign(...partialSigners);
@@ -1813,6 +1932,12 @@ async function trySerializePrivateBaseToBaseTransferTransactionWithLookupTable(
   partialSigners: Keypair[] = [],
   fees?: TransferFees,
 ): Promise<TransactionResponse | undefined> {
+  assertValidSponsorUsage(
+    feePayer,
+    instructions,
+    partialSigners,
+    getConfiguredGaslessSponsorPublicKey(env),
+  );
   if (config.cluster === "custom") {
     return undefined;
   }
@@ -1942,6 +2067,8 @@ export async function buildDepositTransaction(env: AppEnv, input: DepositRequest
     const { sponsor, payer, feePayer, partialSigners, relayFee } = resolveGaslessSponsorship(
       "deposit", env, network, owner, mint, amount, input.gasless,
     );
+    const configuredSponsor = sponsor?.publicKey ?? getConfiguredGaslessSponsorPublicKey(env);
+    assertNoSponsorAccount(configuredSponsor, [owner, mint]);
     const tokenProgram = input.mint !== undefined
       ? await resolveMintTokenProgram(network, mint)
       : TOKEN_PROGRAM_ID;
@@ -1952,6 +2079,7 @@ export async function buildDepositTransaction(env: AppEnv, input: DepositRequest
       authToken,
     );
     const validator = await resolveDepositValidator(config, input.validator);
+    assertNoSponsorAccount(configuredSponsor, [validator]);
     const blockhash = await getBlockhash(config, "base");
     const nativeSolWrapInstructions = await createNativeSolWrapInstructionsIfNeeded(
       config,
@@ -1989,6 +2117,7 @@ export async function buildDepositTransaction(env: AppEnv, input: DepositRequest
     ];
 
     return serializeTransaction(
+      env,
       "deposit",
       "base",
       instructions,
@@ -2080,6 +2209,8 @@ export async function buildWithdrawTransaction(env: AppEnv, input: WithdrawReque
     const { sponsor, payer, feePayer, partialSigners, relayFee } = resolveGaslessSponsorship(
       "withdraw", env, network, owner, mint, amount, input.gasless,
     );
+    const configuredSponsor = sponsor?.publicKey ?? getConfiguredGaslessSponsorPublicKey(env);
+    assertNoSponsorAccount(configuredSponsor, [owner, mint]);
     const ephemeralFee = input.feeBalance === "ephemeral";
     if (ephemeralFee && (!sponsor || input.idempotent === false)) {
       throw new ApiError(
@@ -2096,6 +2227,7 @@ export async function buildWithdrawTransaction(env: AppEnv, input: WithdrawReque
       authToken,
     );
     const validator = await resolveValidator(config, input.validator);
+    assertNoSponsorAccount(configuredSponsor, [validator]);
     const blockhash = await getBlockhash(config, "base");
 
     if (ephemeralFee) {
@@ -2156,6 +2288,7 @@ export async function buildWithdrawTransaction(env: AppEnv, input: WithdrawReque
     }
 
     return serializeTransaction(
+      env,
       "withdraw",
       "base",
       instructions,
@@ -2179,7 +2312,10 @@ export async function buildInitializeMintTransaction(
     const config = resolveRpcConfig(env, input.cluster);
     const payer = parsePublicKey(input.payer, "payer");
     const mint = parsePublicKey(input.mint, "mint");
+    const configuredSponsor = getConfiguredGaslessSponsorPublicKey(env);
+    assertNoSponsorAccount(configuredSponsor, [payer, mint]);
     const validator = await resolveRequiredValidator(config, input.validator);
+    assertNoSponsorAccount(configuredSponsor, [validator]);
     const [transferQueue] = deriveTransferQueue(mint, validator);
     const [rentPda] = deriveRentPda();
     const [vault] = deriveVault(mint);
@@ -2217,6 +2353,7 @@ export async function buildInitializeMintTransaction(
     ];
 
     const response = serializeTransaction(
+      env,
       "initializeMint",
       "base",
       instructions,
@@ -2253,6 +2390,7 @@ export async function buildUndelegateEphemeralAtaTransaction(
     const config = resolveRpcConfig(env, input.cluster);
     const payer = parsePublicKey(input.payer, "payer");
     const mint = parsePublicKey(input.mint, "mint");
+    assertNoSponsorAccount(getConfiguredGaslessSponsorPublicKey(env), [payer, mint]);
     await resolveMintTokenProgram(config, mint);
     const [ephemeralAta] = deriveEphemeralAta(payer, mint);
     const sendRpcEndpoint = await resolveUndelegateEphemeralRpcEndpoint(env, config, ephemeralAta);
@@ -2266,6 +2404,7 @@ export async function buildUndelegateEphemeralAtaTransaction(
     ];
 
     const response = serializeTransaction(
+      env,
       "undelegateEphemeralAta",
       "ephemeral",
       instructions,
@@ -2304,8 +2443,11 @@ export async function buildUpdateStealthPoolTransaction(
     const authority = parsePublicKey(input.authority, "authority");
     const destinations = input.destinations.map((destination, index) =>
       parsePublicKey(destination, `destinations[${index}]`));
+    const configuredSponsor = getConfiguredGaslessSponsorPublicKey(env);
+    assertNoSponsorAccount(configuredSponsor, [payer, authority, ...destinations]);
     const flags = input.splitAcrossKeys ? STEALTH_POOL_SPLIT_ACROSS_KEYS_FLAG : 0;
     const validator = await resolveValidator(config, input.validator);
+    assertNoSponsorAccount(configuredSponsor, [validator]);
     const setupBlockhash = await getBlockhash(config, "base");
     const initializeBlockhash = await getBlockhash(config, "ephemeral", authToken);
     const setupInstructions = [
@@ -2329,6 +2471,7 @@ export async function buildUpdateStealthPoolTransaction(
     ];
 
     const setupTransaction = serializeTransaction(
+      env,
       "stealthPool",
       "base",
       setupInstructions,
@@ -2337,6 +2480,7 @@ export async function buildUpdateStealthPoolTransaction(
       validator,
     );
     const response = serializeTransaction(
+      env,
       "stealthPool",
       "ephemeral",
       initializeInstructions,
@@ -2502,6 +2646,8 @@ export async function buildTransferTransaction(env: AppEnv, input: TransferReque
     const { sponsor, payer, feePayer, partialSigners, relayFee } = resolveGaslessSponsorship(
       "transfer", env, network, from, mint, amount, input.gasless,
     );
+    const configuredSponsor = sponsor?.publicKey ?? getConfiguredGaslessSponsorPublicKey(env);
+    assertNoSponsorAccount(configuredSponsor, [from, to, mint, platformFeeAccount]);
     const privateTransferFee = isPrivateBaseToBaseTransfer(input) ? privateTransferFeeAmount(transferAmount) : 0n;
 
     const isPrivateBaseToEphemeral = input.visibility === "private"
@@ -2533,6 +2679,10 @@ export async function buildTransferTransaction(env: AppEnv, input: TransferReque
       || input.initVaultIfMissing;
 
     const tokenProgram = await resolveMintTokenProgram(network, mint);
+    const sponsorAta = configuredSponsor
+      ? getAssociatedTokenAddressSync(mint, configuredSponsor, true, tokenProgram)
+      : undefined;
+    assertNoSponsorAccount(sponsorAta, [to, platformFeeAccount]);
     const config = await resolveRoutedRpcConfig(
       env,
       input,
@@ -2542,6 +2692,7 @@ export async function buildTransferTransaction(env: AppEnv, input: TransferReque
     const validator = shouldResolveValidator
       ? await resolveValidator(config, input.validator)
       : undefined;
+    assertNoSponsorAccount(configuredSponsor, [validator]);
 
     if (validator && isPrivateBaseToBaseTransfer(input)) {
       const sourceAta = getAssociatedTokenAddressSync(mint, from, true, tokenProgram);
@@ -2664,6 +2815,7 @@ export async function buildTransferTransaction(env: AppEnv, input: TransferReque
       }
     }
     return serializeTransaction(
+      env,
       "transfer",
       sendTo,
       instructions,

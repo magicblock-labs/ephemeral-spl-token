@@ -40,6 +40,7 @@ import {
 
 import app from "./app";
 import {
+  assertValidSponsorUsage,
   ASSOCIATED_TOKEN_PROGRAM_ID,
   deriveStealthPoolFromHandle,
   TOKEN_2022_PROGRAM_ID,
@@ -5022,6 +5023,7 @@ describe("app", () => {
       { overrides: { amount: 499_999 }, reason: "AMOUNT" },
       { overrides: { cluster: "https://custom.rpc.test" }, reason: "CLUSTER" },
       { overrides: { owner: deriveEphemeralAta(wallet.publicKey, new PublicKey(mint))[0].toBase58() }, reason: "OWNER" },
+      { overrides: { owner: sponsor.publicKey.toBase58() }, reason: "OWNER" },
     ])("rejects invalid sponsored request: $reason $overrides", async ({ overrides, reason }) => {
       const response = await request(overrides);
       expect(response.status).toBe(400);
@@ -5149,6 +5151,7 @@ describe("app", () => {
       { overrides: {}, balance: undefined, code: "INSUFFICIENT_EPHEMERAL_BALANCE" },
       { overrides: { gasless: undefined }, balance: 1_000_000n, code: "INVALID_GASLESS_WITHDRAW_FEE_BALANCE" },
       { overrides: { idempotent: false }, balance: 1_000_000n, code: "INVALID_GASLESS_WITHDRAW_FEE_BALANCE" },
+      { overrides: { owner: sponsor.publicKey.toBase58() }, balance: 1_000_000n, code: "INVALID_GASLESS_WITHDRAW_OWNER" },
     ])("rejects with $code for $overrides and balance $balance", async ({ overrides, balance, code }) => {
       if (balance === undefined) {
         vi.spyOn(Connection.prototype, "getAccountInfo").mockResolvedValue(createMintAccountInfo(TOKEN_PROGRAM_ID));
@@ -5163,39 +5166,247 @@ describe("app", () => {
 
   it.each([
     { cluster: "mainnet", mint: DEVNET_USDC_MINT, amount: 500_000, error: "INVALID_GASLESS_TRANSFER_MINT" },
+    { cluster: "mainnet", mint: "So11111111111111111111111111111111111111112", amount: 500_000, error: "INVALID_GASLESS_TRANSFER_MINT" },
     { cluster: "devnet", mint: DEVNET_USDC_MINT, amount: 499_999, error: "INVALID_GASLESS_TRANSFER_AMOUNT" },
-    { cluster: "https://custom.gasless.rpc.test", mint: owner, amount: 500_000, error: undefined },
-  ])("preserves gasless transfer policy for $cluster $amount", async ({ error, ...input }) => {
+    { cluster: "https://custom.gasless.rpc.test", mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", amount: 500_000, error: "INVALID_GASLESS_TRANSFER_CLUSTER" },
+    { cluster: "https://custom.gasless.rpc.test", mint: "So11111111111111111111111111111111111111112", amount: 500_000, error: "INVALID_GASLESS_TRANSFER_CLUSTER" },
+    { cluster: undefined, envCluster: "custom" as const, mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", amount: 500_000, error: "INVALID_GASLESS_TRANSFER_CLUSTER" },
+    { cluster: "mainnet", mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", amount: 500_000, fromSponsor: true, visibility: "public" as const, error: "INVALID_GASLESS_TRANSFER_OWNER" },
+    { cluster: "mainnet", mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", amount: 500_000, fromSponsor: true, visibility: "private" as const, error: "INVALID_GASLESS_TRANSFER_OWNER" },
+  ])("enforces gasless transfer validation for $cluster $mint $amount", async ({ error, envCluster, fromSponsor, visibility = "public", ...input }) => {
     const sponsor = Keypair.generate();
-    vi.spyOn(Connection.prototype, "getLatestBlockhash").mockResolvedValue({
-      blockhash: "11111111111111111111111111111111",
-      lastValidBlockHeight: 123,
-    });
-    vi.spyOn(Connection.prototype, "getAccountInfo").mockResolvedValue(createMintAccountInfo(TOKEN_PROGRAM_ID));
     const response = await app.request("/v1/spl/transfer", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         ...input,
-        from: owner,
+        from: fromSponsor ? sponsor.publicKey.toBase58() : owner,
         to: destination,
         validator: resolvedValidator,
-        visibility: "public",
+        visibility,
         fromBalance: "base",
         toBalance: "base",
         gasless: true,
       }),
+    }, {
+      ...env,
+      CLUSTER: envCluster ?? env.CLUSTER,
+      GASLESS_SPONSOR_SECRET_KEY: JSON.stringify(Array.from(sponsor.secretKey)),
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: error } });
+  });
+
+  it.each([
+    {
+      name: "non-gasless deposit with sponsor owner",
+      path: "/v1/spl/deposit",
+      body: (sponsorAddress: string) => ({ owner: sponsorAddress, amount: 500_000, gasless: false }),
+    },
+    {
+      name: "non-gasless withdraw with sponsor owner",
+      path: "/v1/spl/withdraw",
+      body: (sponsorAddress: string) => ({ owner: sponsorAddress, mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", amount: 500_000, gasless: false }),
+    },
+    {
+      name: "non-gasless transfer with sponsor sender",
+      path: "/v1/spl/transfer",
+      body: (sponsorAddress: string) => ({ from: sponsorAddress, to: destination, mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", amount: 500_000, visibility: "public", fromBalance: "base", toBalance: "base", gasless: false }),
+    },
+    {
+      name: "gasless transfer with sponsor recipient",
+      path: "/v1/spl/transfer",
+      body: (sponsorAddress: string) => ({ from: owner, to: sponsorAddress, mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", amount: 500_000, visibility: "private", fromBalance: "base", toBalance: "base", gasless: true }),
+    },
+    {
+      name: "gasless transfer with sponsor ATA as platformFeeAccount",
+      path: "/v1/spl/transfer",
+      body: (sponsorAddress: string) => ({ from: owner, to: destination, mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", amount: 500_000, visibility: "public", fromBalance: "base", toBalance: "base", gasless: true, platformFeeBps: 100, platformFeeAccount: deriveAssociatedTokenAddress("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", sponsorAddress) }),
+    },
+    {
+      name: "initialize-mint with sponsor payer",
+      path: "/v1/spl/initialize-mint",
+      body: (sponsorAddress: string) => ({ payer: sponsorAddress, mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v" }),
+    },
+    {
+      name: "undelegate-ephemeral-ata with sponsor payer",
+      path: "/v1/spl/undelegate-ephemeral-ata",
+      body: (sponsorAddress: string) => ({ payer: sponsorAddress, mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v" }),
+    },
+    {
+      name: "stealth-pool with sponsor destination",
+      path: "/v1/spl/stealth-pool",
+      headers: { authorization: `Bearer ${owner}.test-token` },
+      body: (sponsorAddress: string) => ({ payer: owner, authority: owner, handle: stealthHandle, destinations: [sponsorAddress] }),
+    },
+    {
+      name: "swap with sponsor userPublicKey",
+      path: "/v1/swap/swap",
+      body: (sponsorAddress: string) => ({
+        userPublicKey: sponsorAddress,
+        quoteResponse: {
+          inputMint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+          inAmount: "1000000",
+          outputMint: "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+          outAmount: "999000",
+          otherAmountThreshold: "994000",
+          swapMode: "ExactIn",
+          slippageBps: 50,
+          priceImpactPct: "0",
+          routePlan: [],
+        },
+      }),
+    },
+  ])("rejects configured sponsor address in $name", async ({ path, body, headers }) => {
+    const sponsor = Keypair.generate();
+    vi.spyOn(Connection.prototype, "getAccountInfo").mockResolvedValue(createMintAccountInfo(TOKEN_PROGRAM_ID));
+    const response = await app.request(path, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify(body(sponsor.publicKey.toBase58())),
     }, { ...env, GASLESS_SPONSOR_SECRET_KEY: JSON.stringify(Array.from(sponsor.secretKey)) });
-    expect(response.status).toBe(error ? 400 : 200);
-    const json = await response.json() as TransactionResponse & { error: { code: string } };
-    if (error) {
-      expect(json.error.code).toBe(error);
-    } else {
-      const transaction = Transaction.from(Buffer.from(json.transactionBase64, "base64"));
-      expect(transaction.feePayer?.equals(sponsor.publicKey)).toBe(true);
-      expect(transaction.verifySignatures(false)).toBe(true);
-      expect(transaction.instructions[0]?.data.readBigUInt64LE(1)).toBe(200_000n);
-    }
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: "INVALID_SPONSOR_ACCOUNT" } });
+  });
+
+  describe("assertValidSponsorUsage", () => {
+    const sponsor = Keypair.generate();
+    const user = Keypair.generate().publicKey;
+    const tokenTransferIx = (authority: PublicKey, programId = TOKEN_PROGRAM_ID) => new TransactionInstruction({
+      programId,
+      keys: [
+        { pubkey: Keypair.generate().publicKey, isSigner: false, isWritable: true },
+        { pubkey: Keypair.generate().publicKey, isSigner: false, isWritable: true },
+        { pubkey: authority, isSigner: true, isWritable: false },
+      ],
+      data: Buffer.from([3, 1, 0, 0, 0, 0, 0, 0, 0]),
+    });
+    const externalUserIx = tokenTransferIx(user);
+    const esplSponsorIx = (discriminator: number, signerIndices: number[], nonSignerIndices: number[] = []) => {
+      const length = Math.max(...signerIndices, ...nonSignerIndices, 0) + 1;
+      const keys = Array.from({ length }, (_, index) => ({
+        pubkey: signerIndices.includes(index) || nonSignerIndices.includes(index)
+          ? sponsor.publicKey
+          : Keypair.generate().publicKey,
+        isSigner: signerIndices.includes(index),
+        isWritable: true,
+      }));
+      return new TransactionInstruction({
+        programId: EPHEMERAL_SPL_TOKEN_PROGRAM_ID,
+        keys,
+        data: Buffer.from([discriminator]),
+      });
+    };
+
+    it("allows sponsor payer slots when an external signer is required", () => {
+      const idempotentCreateAta = new TransactionInstruction({
+        programId: ASSOCIATED_TOKEN_PROGRAM_ID,
+        keys: [
+          { pubkey: sponsor.publicKey, isSigner: true, isWritable: true },
+          { pubkey: Keypair.generate().publicKey, isSigner: false, isWritable: true },
+          { pubkey: user, isSigner: false, isWritable: false },
+        ],
+        data: Buffer.from([1]),
+      });
+      expect(() => assertValidSponsorUsage(
+        sponsor.publicKey,
+        [externalUserIx, idempotentCreateAta, esplSponsorIx(0, [1]), esplSponsorIx(4, [0]), esplSponsorIx(25, [0])],
+        [sponsor],
+        sponsor.publicKey,
+      )).not.toThrow();
+    });
+
+    it("allows unsigned transactions that exclude the configured sponsor", () => {
+      expect(() => assertValidSponsorUsage(
+        user,
+        [externalUserIx],
+        [],
+        sponsor.publicKey,
+      )).not.toThrow();
+    });
+
+    it("rejects unsigned transactions containing the configured sponsor as feePayer or instruction account", () => {
+      expect(() => assertValidSponsorUsage(
+        sponsor.publicKey,
+        [externalUserIx],
+        [],
+        sponsor.publicKey,
+      )).toThrow("Sponsor address cannot be used in transaction accounts");
+
+      expect(() => assertValidSponsorUsage(
+        user,
+        [externalUserIx, esplSponsorIx(16, [], [5])],
+        [],
+        sponsor.publicKey,
+      )).toThrow("Sponsor address cannot be used in transaction accounts");
+    });
+
+    it("rejects transactions with no external signer", () => {
+      expect(() => assertValidSponsorUsage(
+        sponsor.publicKey,
+        [esplSponsorIx(0, [1])],
+        [sponsor],
+        sponsor.publicKey,
+      )).toThrow("Sponsored transactions must require an external signer");
+    });
+
+    it.each([
+      {
+        name: "SystemProgram.transfer",
+        ix: SystemProgram.transfer({ fromPubkey: sponsor.publicKey, toPubkey: user, lamports: 1 }),
+      },
+      {
+        name: "SPL Token transfer",
+        ix: tokenTransferIx(sponsor.publicKey, TOKEN_PROGRAM_ID),
+      },
+      {
+        name: "Token-2022 transfer",
+        ix: tokenTransferIx(sponsor.publicKey, TOKEN_2022_PROGRAM_ID),
+      },
+      {
+        name: "non-idempotent ATA instruction",
+        ix: new TransactionInstruction({
+          programId: ASSOCIATED_TOKEN_PROGRAM_ID,
+          keys: [{ pubkey: sponsor.publicKey, isSigner: true, isWritable: true }],
+          data: Buffer.from([2]),
+        }),
+      },
+      {
+        name: "eSPL owner slot on AsyncQueuedPrivateTransfer",
+        ix: esplSponsorIx(25, [0, 5]),
+      },
+      {
+        name: "eSPL non-signer owner slot on InitializeEphemeralAta",
+        ix: esplSponsorIx(0, [1], [2]),
+      },
+      {
+        name: "eSPL WithdrawSplTokens owner slot",
+        ix: esplSponsorIx(3, [0]),
+      },
+      {
+        name: "eSPL DepositAndQueueTransfer owner slot",
+        ix: esplSponsorIx(16, [6]),
+      },
+      {
+        name: "eSPL DepositAndQueueTransfer destination slot",
+        ix: esplSponsorIx(16, [], [5]),
+      },
+      {
+        name: "eSPL AsyncLamportsTransfer",
+        ix: esplSponsorIx(20, [0]),
+      },
+      {
+        name: "unknown eSPL instruction",
+        ix: esplSponsorIx(99, [0]),
+      },
+    ])("rejects sponsor in non-payer role in $name", ({ ix }) => {
+      expect(() => assertValidSponsorUsage(
+        sponsor.publicKey,
+        [externalUserIx, ix],
+        [sponsor],
+        sponsor.publicKey,
+      )).toThrow("Sponsor can only appear as an instruction payer");
+    });
   });
 
   it("builds a gasless private transfer with the sponsor as fee payer", async () => {
