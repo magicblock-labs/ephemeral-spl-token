@@ -19,7 +19,7 @@ use solana_address::{address_eq, Address};
 use spl_token_interface::ID as SPL_TOKEN_PROGRAM_ID;
 
 use crate::processor::internal::{
-    get_associated_token_address, read_mint_decimals,
+    get_associated_token_address, is_supported_token_program, read_mint_decimals,
     rent_pda::{RENT_PDA, RENT_PDA_BUMP, RENT_PDA_SEED},
     token_vault::withdraw_ephemeral_ata_tokens,
     unwrap_pda::NATIVE_MINT,
@@ -131,6 +131,11 @@ pub(crate) fn settle_and_close_shuttle_accounts(
     let mut shuttle_bump = None;
     if shuttle_present {
         require!(shuttle_info.owned_by(&crate::ID), ProgramError::InvalidAccountOwner);
+        require!(
+            is_supported_token_program(token_program_info.address())
+                && mint_info.owned_by(token_program_info.address()),
+            ProgramError::IncorrectProgramId
+        );
 
         let shuttle = load_initialized::<ShuttleMetadata>(unsafe { shuttle_info.borrow_unchecked() })?;
         require_eq_keys!(
@@ -138,12 +143,31 @@ pub(crate) fn settle_and_close_shuttle_accounts(
             rent_reimbursement_info.address(),
             ProgramError::IncorrectAuthority
         );
-        // Both token branches below act for the shuttle under `mint_info`'s seeds; bind it once.
-        if shuttle_wallet_present || shuttle_ephemeral_present {
-            let derived_shuttle =
-                ShuttleMetadata::derive_pda(&shuttle.owner, mint_info.address(), shuttle.id, shuttle.bump)?;
-            require_eq_keys!(&derived_shuttle, shuttle_info.address(), ProgramError::InvalidSeeds);
+        let derived_shuttle =
+            ShuttleMetadata::derive_pda(&shuttle.owner, mint_info.address(), shuttle.id, shuttle.bump)?;
+        require_eq_keys!(&derived_shuttle, shuttle_info.address(), ProgramError::InvalidSeeds);
+
+        if !shuttle_ephemeral_present {
+            let (derived_shuttle_ephemeral_ata, _) =
+                EphemeralAta::find_pda(shuttle_info.address(), mint_info.address());
+            require_eq_keys!(
+                &derived_shuttle_ephemeral_ata,
+                shuttle_ephemeral_ata_info.address(),
+                ProgramError::InvalidSeeds
+            );
         }
+
+        let expected_shuttle_wallet_ata = get_associated_token_address(
+            shuttle_info.address(),
+            mint_info.address(),
+            token_program_info.address(),
+        );
+        require_eq_keys!(
+            &expected_shuttle_wallet_ata,
+            shuttle_wallet_ata_info.address(),
+            ProgramError::InvalidSeeds
+        );
+
         shuttle_id = shuttle.id;
         let shuttle_owner = shuttle.owner;
         shuttle_owner_opt = Some(shuttle_owner);
@@ -200,15 +224,35 @@ pub(crate) fn settle_and_close_shuttle_accounts(
     let native_amount = shuttle_wallet_amount
         .checked_add(shuttle_ephemeral_amount)
         .ok_or(ProgramError::InvalidArgument)?;
-    let deliver_native = native_delivery_eligible(
-        native_accounts,
-        rent_reimbursement_info,
-        shuttle_owner_opt.as_ref(),
-        mint_info,
-        token_program_info,
-        shuttle_wallet_present,
-        native_amount,
-    )?;
+    let deliver_native = close_stash.is_none()
+        && native_delivery_eligible(
+            native_accounts,
+            rent_reimbursement_info,
+            shuttle_owner_opt.as_ref(),
+            mint_info,
+            token_program_info,
+            shuttle_wallet_present,
+            native_amount,
+        )?;
+
+    if !deliver_native && native_amount != 0 {
+        let shuttle_owner = require_some!(shuttle_owner_opt.as_ref(), ProgramError::InvalidAccountData);
+        if !shuttle_owner.is_on_curve() {
+            let expected_destination_ata =
+                get_associated_token_address(shuttle_owner, mint_info.address(), token_program_info.address());
+            require_eq_keys!(
+                &expected_destination_ata,
+                destination_token_info.address(),
+                ProgramError::InvalidSeeds
+            );
+        }
+        validate_token_account(
+            destination_token_info,
+            mint_info.address(),
+            Some(shuttle_owner),
+            Some(token_program_info.address()),
+        )?;
+    }
 
     if shuttle_ephemeral_amount != 0 {
         withdraw_ephemeral_ata_tokens(
@@ -329,6 +373,7 @@ fn native_delivery_eligible(
         || !rent_reimbursement_info.owned_by(&SYSTEM_PROGRAM_ID)
         || rent_reimbursement_info.data_len() != 0
         || !owner_wallet_info.owned_by(&SYSTEM_PROGRAM_ID)
+        || !owner_wallet_info.address().is_on_curve()
         || owner_wallet_info.address() == rent_reimbursement_info.address()
     {
         return Ok(false);
@@ -401,7 +446,9 @@ fn close_empty_stash_after_settlement(
         Some(stash_pda_info.address()),
         Some(token_program_info.address()),
     )?;
-    require!(token_account.amount() == 0, ProgramError::InvalidArgument);
+    if token_account.amount() != 0 {
+        return Ok(());
+    }
 
     let bump_seed = [stash_bump];
     let stash_signer_seeds = StashPda::signer_seeds(&user_address, mint_info.address(), &bump_seed);

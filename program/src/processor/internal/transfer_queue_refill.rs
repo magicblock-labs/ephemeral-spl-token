@@ -2,7 +2,7 @@ use ephemeral_spl_interface::{
     consts::TRANSFER_QUEUE_REFILL_LAMPORTS,
     require, require_eq_keys,
     state::{
-        transfer_queue::{queue_views_checked, QUEUE_SEED},
+        transfer_queue::{queue_views_checked, TransferQueue, TransferQueueHeader},
         transfer_queue_refill::derive_transfer_queue_refill_state_address,
     },
 };
@@ -31,7 +31,7 @@ pub(crate) fn queue_refill_state_address(queue: &Address) -> Address {
     derive_transfer_queue_refill_state_address(queue).0
 }
 
-pub(crate) fn validate_queue_account(queue_info: &AccountView) -> Result<(), ProgramError> {
+pub(crate) fn validate_queue_account(queue_info: &AccountView) -> Result<TransferQueueHeader, ProgramError> {
     let delegation_program = ephemeral_spl_interface::program::DELEGATION_PROGRAM_ID;
     require!(
         queue_info.owned_by(&crate::ID) || queue_info.owned_by(&delegation_program),
@@ -40,20 +40,10 @@ pub(crate) fn validate_queue_account(queue_info: &AccountView) -> Result<(), Pro
 
     let queue_data = unsafe { queue_info.borrow_unchecked() };
     let (header, _) = queue_views_checked(queue_data)?;
-    let bump_seed = [header.bump];
-    let derived_queue = Address::create_program_address(
-        &[
-            QUEUE_SEED,
-            header.mint.as_ref(),
-            header.validator.as_ref(),
-            bump_seed.as_ref(),
-        ],
-        &crate::ID,
-    )
-    .map_err(|_| ProgramError::InvalidAccountData)?;
+    let derived_queue = TransferQueue::derive_pda(&header.mint, &header.validator, header.bump)?;
     require_eq_keys!(&derived_queue, queue_info.address(), ProgramError::InvalidSeeds);
 
-    Ok(())
+    Ok(*header)
 }
 
 pub(crate) fn validate_rent_pda(rent_pda_info: &AccountView) -> Result<(), ProgramError> {
