@@ -1,7 +1,6 @@
 use ephemeral_rollups_pinocchio::pda::ephemeral_balance_pda_from_payer;
 use ephemeral_spl_interface::{
-    args::ExecuteQueuedTransferArgs, require, require_eq_keys, require_n_accounts,
-    state::global_vault::GlobalVault,
+    args::ExecuteQueuedTransferArgs, require, require_eq_keys, require_n_accounts, state::global_vault::GlobalVault,
 };
 use pinocchio::{
     cpi::{Seed, Signer},
@@ -16,9 +15,12 @@ use spl_token_interface::ID as SPL_TOKEN_PROGRAM_ID;
 use wheels::layout::Decodable as _;
 
 use crate::processor::internal::{
-    get_associated_token_address, read_mint_decimals,
+    get_associated_token_address,
+    queue_authorized_action::EXECUTE_READY_QUEUED_TRANSFER_ESCROW_INDEX,
+    read_mint_decimals,
     rent_pda::{RENT_PDA, RENT_PDA_BUMP, RENT_PDA_SEED},
     token_vault::validate_vault_for_mint,
+    transfer_queue_refill::validate_queue_account,
     unwrap_pda::{NATIVE_MINT, UNWRAP_PDA, UNWRAP_PDA_BUMP, UNWRAP_PDA_SEED},
 };
 
@@ -75,8 +77,19 @@ pub fn process_execute_ready_queued_transfer(accounts: &[AccountView], instructi
     // Note that accounts [source_program, escrow_authority, escrow_signer] are appended by DLP's
     // CallHandlerV2 instruction.
     require_eq_keys!(source_program.address(), &crate::ID, ProgramError::IncorrectAuthority);
+    require!(
+        args.escrow_index() == EXECUTE_READY_QUEUED_TRANSFER_ESCROW_INDEX,
+        ProgramError::InvalidArgument
+    );
 
     require!(escrow_signer.is_signer(), ProgramError::MissingRequiredSignature);
+
+    let queue_header = validate_queue_account(escrow_authority)?;
+    require_eq_keys!(
+        &queue_header.mint,
+        mint_info.address(),
+        ProgramError::InvalidAccountData
+    );
 
     let expected_escrow = ephemeral_balance_pda_from_payer(escrow_authority.address(), args.escrow_index());
     require_eq_keys!(&expected_escrow, escrow_signer.address(), ProgramError::InvalidSeeds);

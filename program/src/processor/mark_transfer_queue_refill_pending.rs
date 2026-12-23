@@ -16,7 +16,10 @@ use solana_address::Address;
 
 use crate::processor::internal::{
     rent_pda::{RENT_PDA_BUMP, RENT_PDA_SEED},
-    transfer_queue_refill::{validate_queue_account, validate_queue_refill_state_address, validate_rent_pda},
+    transfer_queue_refill::{
+        validate_queue_account, validate_queue_refill_state_address, validate_rent_pda,
+        MARK_TRANSFER_QUEUE_REFILL_PENDING_ESCROW_INDEX,
+    },
 };
 
 ///
@@ -52,6 +55,10 @@ pub fn process_mark_transfer_queue_refill_pending(accounts: &[AccountView], inst
         ProgramError::IncorrectProgramId
     );
     require_eq_keys!(source_program.address(), &crate::ID, ProgramError::IncorrectAuthority);
+    require!(
+        escrow_index == MARK_TRANSFER_QUEUE_REFILL_PENDING_ESCROW_INDEX,
+        ProgramError::InvalidArgument
+    );
     require!(escrow_signer.is_signer(), ProgramError::MissingRequiredSignature);
 
     let expected_escrow = ephemeral_balance_pda_from_payer(escrow_authority.address(), escrow_index);

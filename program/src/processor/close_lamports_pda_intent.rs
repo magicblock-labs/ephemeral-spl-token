@@ -1,14 +1,14 @@
-use ephemeral_spl_interface::{require, require_eq_keys, require_n_accounts_with_ignored};
+use ephemeral_rollups_pinocchio::pda::ephemeral_balance_pda_from_payer;
+use ephemeral_spl_interface::{require, require_eq_keys, require_n_accounts};
 use pinocchio::{
     error::ProgramError,
     sysvars::{rent::Rent, Sysvar},
     AccountView, ProgramResult,
 };
-use solana_address::Address;
 
-use crate::processor::internal::{lamports_pda::derive_lamports_pda, rent_pda::RENT_PDA};
-
-const DLP_EPHEMERAL_BALANCE_TAG: &[u8] = b"balance";
+use crate::processor::internal::{
+    lamports_pda::derive_lamports_pda, rent_pda::RENT_PDA, shuttle_delegation::DEFAULT_ESCROW_INDEX,
+};
 
 ///
 /// Executes on:
@@ -19,8 +19,9 @@ const DLP_EPHEMERAL_BALANCE_TAG: &[u8] = b"balance";
 ///  1: [writable]          - PDA     : Lamports PDA account.
 ///  2: []                  - Any     : Payer / original authority used in PDA derivation.
 ///  3: []                  - Any     : Destination account.
-///  4: []                  - Any     : Escrow authority.
-///  5: [signer]            - PDA     : Escrow signer PDA.
+///  4: []                  - Program : Source program (must equal this program).
+///  5: []                  - Any     : Escrow authority.
+///  6: [signer]            - PDA     : Escrow signer PDA.
 ///
 /// Instruction Data: escrow_index (u8) + salt ([u8; 32])
 ///
@@ -31,14 +32,20 @@ pub fn process_close_lamports_pda_intent(accounts: &[AccountView], instruction_d
         lamports_pda_info,
         payer_info,
         destination_info,
-    ] = require_n_accounts_with_ignored!(accounts, 4);
+        source_program,
+        escrow_authority,
+        escrow_signer,
+    ] = require_n_accounts!(accounts, 7);
 
     let (escrow_index, salt) = parse_escrow_index_and_salt(instruction_data)?;
-    require!(accounts.len() >= 6, ProgramError::NotEnoughAccountKeys);
 
-    let escrow_authority = &accounts[accounts.len() - 2];
-    let escrow_signer = &accounts[accounts.len() - 1];
-
+    require_eq_keys!(source_program.address(), &crate::ID, ProgramError::IncorrectAuthority);
+    require_eq_keys!(
+        escrow_authority.address(),
+        payer_info.address(),
+        ProgramError::IncorrectAuthority
+    );
+    require!(escrow_index == DEFAULT_ESCROW_INDEX, ProgramError::InvalidArgument);
     require!(escrow_signer.is_signer(), ProgramError::MissingRequiredSignature);
     require!(
         rent_pda_info.owned_by(&pinocchio_system::ID),
@@ -49,15 +56,7 @@ pub fn process_close_lamports_pda_intent(accounts: &[AccountView], instruction_d
         ProgramError::InvalidAccountOwner
     );
 
-    let escrow_index_seed = [escrow_index];
-    let (expected_escrow, _) = Address::find_program_address(
-        &[
-            DLP_EPHEMERAL_BALANCE_TAG,
-            escrow_authority.address().as_ref(),
-            escrow_index_seed.as_ref(),
-        ],
-        &ephemeral_rollups_pinocchio::ID,
-    );
+    let expected_escrow = ephemeral_balance_pda_from_payer(escrow_authority.address(), escrow_index);
     require_eq_keys!(&expected_escrow, escrow_signer.address(), ProgramError::InvalidSeeds);
 
     require_eq_keys!(&RENT_PDA, rent_pda_info.address(), ProgramError::InvalidSeeds);
