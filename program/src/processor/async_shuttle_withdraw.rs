@@ -29,7 +29,7 @@ use crate::processor::internal::{
         build_async_shuttle_close_instruction, delegate_sponsored_shuttle_with_post_actions,
         prepare_sponsored_shuttle_delegation, AsyncShuttleCommonArgs,
     },
-    validate_token_account,
+    validate_owner_settlement_token_account, validate_token_account,
 };
 
 struct AsyncShuttleWithdrawAccounts<'a> {
@@ -176,11 +176,11 @@ pub fn process_async_shuttle_withdraw(
         return Ok(());
     }
 
-    validate_token_account(
+    validate_owner_settlement_token_account(
         accounts.owner_token_info,
         &prepared.mint,
-        Some(accounts.owner_info.address()),
-        Some(accounts.token_program_info.address()),
+        accounts.owner_info.address(),
+        accounts.token_program_info.address(),
     )?;
     validate_token_account(
         accounts.shuttle_wallet_ata_info,

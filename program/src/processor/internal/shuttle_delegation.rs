@@ -32,6 +32,7 @@ use crate::processor::internal::{
     ephemeral_ata::initialize_shuttle_with_sponsor,
     rent_pda::{RENT_PDA, RENT_PDA_BUMP, RENT_PDA_SEED},
     token_vault::transfer_to_vault_for_mint,
+    validate_owner_settlement_token_account,
 };
 
 pub(crate) const DEFAULT_ESCROW_INDEX: u8 = u8::MAX;
@@ -92,6 +93,13 @@ pub(crate) fn process_async_shuttle_with_post_actions(
     if prepared.already_delegated {
         return Ok(());
     }
+
+    validate_owner_settlement_token_account(
+        accounts.owner_source_token_info,
+        &prepared.mint,
+        accounts.owner_info.address(),
+        accounts.token_program_info.address(),
+    )?;
 
     transfer_to_vault_for_mint(
         accounts.global_vault_info,
