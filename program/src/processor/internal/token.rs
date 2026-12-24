@@ -1,4 +1,4 @@
-use ephemeral_spl_interface::{require, state::transfer_queue::SplTokenProgram};
+use ephemeral_spl_interface::{require, require_eq_keys, state::transfer_queue::SplTokenProgram};
 use pinocchio::{error::ProgramError, AccountView};
 use pinocchio_token_2022::state::{Mint, TokenAccount};
 use solana_address::{address_eq, Address};
@@ -79,6 +79,26 @@ pub(crate) fn validate_token_account<'a>(
     }
 
     Ok(token)
+}
+
+#[inline(always)]
+pub(crate) fn validate_owner_settlement_token_account<'a>(
+    ata_info: &'a AccountView,
+    expected_mint: &Address,
+    expected_owner: &Address,
+    expected_token_program: &Address,
+) -> Result<&'a TokenAccount, ProgramError> {
+    if !expected_owner.is_on_curve() {
+        let expected_ata = get_associated_token_address(expected_owner, expected_mint, expected_token_program);
+        require_eq_keys!(&expected_ata, ata_info.address(), ProgramError::InvalidSeeds);
+    }
+
+    validate_token_account(
+        ata_info,
+        expected_mint,
+        Some(expected_owner),
+        Some(expected_token_program),
+    )
 }
 
 #[inline(always)]

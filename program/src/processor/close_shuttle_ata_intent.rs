@@ -23,7 +23,7 @@ use crate::processor::internal::{
     rent_pda::{RENT_PDA, RENT_PDA_BUMP, RENT_PDA_SEED},
     token_vault::withdraw_ephemeral_ata_tokens,
     unwrap_pda::NATIVE_MINT,
-    validate_token_account,
+    validate_owner_settlement_token_account, validate_token_account,
 };
 const DLP_EPHEMERAL_BALANCE_TAG: &[u8] = b"balance";
 
@@ -237,20 +237,11 @@ pub(crate) fn settle_and_close_shuttle_accounts(
 
     if !deliver_native && native_amount != 0 {
         let shuttle_owner = require_some!(shuttle_owner_opt.as_ref(), ProgramError::InvalidAccountData);
-        if !shuttle_owner.is_on_curve() {
-            let expected_destination_ata =
-                get_associated_token_address(shuttle_owner, mint_info.address(), token_program_info.address());
-            require_eq_keys!(
-                &expected_destination_ata,
-                destination_token_info.address(),
-                ProgramError::InvalidSeeds
-            );
-        }
-        validate_token_account(
+        validate_owner_settlement_token_account(
             destination_token_info,
             mint_info.address(),
-            Some(shuttle_owner),
-            Some(token_program_info.address()),
+            shuttle_owner,
+            token_program_info.address(),
         )?;
     }
 
