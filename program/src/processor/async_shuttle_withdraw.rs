@@ -4,9 +4,9 @@ use alloc::string::ToString;
 use dlp_api::compact::ClearText;
 use ephemeral_rollups_pinocchio::consts::MAGIC_PROGRAM_ID;
 use ephemeral_spl_interface::{
+    args::AsyncShuttleWithdrawArgs,
     debug_log,
     error::EphemeralSplError,
-    args::AsyncShuttleWithdrawArgs,
     require, require_eq_keys, require_n_accounts,
     state::{
         ephemeral_ata::EphemeralAta,
@@ -27,7 +27,7 @@ use crate::processor::internal::{
     get_associated_token_address, read_mint_decimals,
     shuttle_delegation::{
         build_async_shuttle_close_instruction, delegate_sponsored_shuttle_with_post_actions,
-        prepare_sponsored_shuttle_delegation, AsyncShuttleCommonArgs,
+        prepare_sponsored_shuttle_delegation, AsyncShuttleCommonArgs, ShuttleClose,
     },
     validate_token_account,
 };
@@ -217,7 +217,9 @@ pub fn process_async_shuttle_withdraw(
             accounts.shuttle_wallet_ata_info.address(),
             accounts.owner_token_info.address(),
             accounts.token_program_info.address(),
-            None,
+            ShuttleClose::SponsoredWithdrawal {
+                validator: args.validator(),
+            },
         ),
         close_magic_ata_source_action(&accounts),
     ]);

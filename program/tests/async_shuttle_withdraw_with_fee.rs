@@ -5,9 +5,9 @@ use dlp_api::{
     state::DelegationRecord,
 };
 use ephemeral_spl_interface::{
+    args::AsyncShuttleTransferArgs,
     error::EphemeralSplError,
     instruction::ESplInstruction,
-    args::AsyncShuttleTransferArgs,
     state::transfer_queue::{TransferQueue, TransferQueueHeader, HEADER_LEN},
     ID as PROGRAM,
 };
@@ -187,8 +187,8 @@ impl Fixture {
             .result
     }
 
-    /// The post-delegation actions stored behind the shuttle's delegation record.
-    async fn stored_actions(&mut self) -> Vec<Action> {
+    /// The validator and post-delegation actions stored in the shuttle's delegation record.
+    async fn stored_actions(&mut self) -> (Pubkey, Vec<Action>) {
         let record = self
             .context
             .banks_client
@@ -196,9 +196,12 @@ impl Fixture {
             .await
             .unwrap()
             .expect("delegation record must exist");
+        let (header, mut payload) = record.data.split_at(DelegationRecord::size_with_discriminator());
+        let validator = DelegationRecord::try_from_bytes_with_discriminator(header)
+            .unwrap()
+            .authority;
         let actions =
-            PostDelegationActions::deserialize(&mut &record.data[DelegationRecord::size_with_discriminator()..])
-                .expect("stored post-delegation payload must decode");
+            PostDelegationActions::deserialize(&mut payload).expect("stored post-delegation payload must decode");
         let keys: Vec<Pubkey> = actions
             .signers
             .iter()
@@ -215,7 +218,7 @@ impl Fixture {
             }
             MaybeEncryptedAccountMeta::Encrypted(_) => panic!("withdraw actions are cleartext"),
         };
-        actions
+        let decoded = actions
             .instructions
             .iter()
             .map(|ix| {
@@ -225,7 +228,8 @@ impl Fixture {
                     ix.data.prefix.clone(),
                 )
             })
-            .collect()
+            .collect();
+        (Pubkey::new_from_array(validator.to_bytes()), decoded)
     }
 
     fn transfer_action(&self, destination: Pubkey, amount: u64) -> Action {
@@ -239,6 +243,10 @@ impl Fixture {
         ];
         (spl_token_interface::ID, accounts, data)
     }
+}
+
+fn assert_sponsored_close_data(data: &[u8], validator: Pubkey) {
+    assert_eq!(data, ESplInstruction::AsyncShuttleClose.with_data(validator.as_ref()));
 }
 
 #[tokio::test]
@@ -259,27 +267,84 @@ async fn withdraw_with_fee_pays_the_queue_vault_before_funding_the_shuttle() {
         TransactionError::InstructionError(1, InstructionError::AccountAlreadyInitialized)
     );
 
-    let actions = fx.stored_actions().await;
+    let (validator, actions) = fx.stored_actions().await;
     assert_eq!(actions.len(), 4, "fee, shuttle funding, undelegate, close");
     assert_eq!(actions[0], fx.transfer_action(fx.ata(fx.queue), FEE));
     assert_eq!(actions[1], fx.transfer_action(fx.ata(fx.shuttle().0), AMOUNT - FEE));
-    assert_eq!(
-        actions[2].2[0],
-        ESplInstruction::AsyncShuttleClose.value()
-    );
+    assert_sponsored_close_data(&actions[2].2, validator);
     assert_eq!(actions[3].0, utils::magic_program_id());
+    let close = &actions[2].1;
+    assert_eq!(close[0], (payer, true, false));
+    assert_eq!(
+        close[1],
+        (Pubkey::find_program_address(&[b"rent"], &PROGRAM).0, true, false)
+    );
+    assert_eq!(
+        close[9],
+        (
+            Pubkey::find_program_address(&[b"shuttle-close-fee", validator.as_ref()], &PROGRAM).0,
+            false,
+            true
+        )
+    );
+    assert_eq!(
+        close[10],
+        (
+            ephemeral_rollups_pinocchio::pda::magic_fee_vault_pda_from_validator(&validator),
+            false,
+            true
+        )
+    );
 }
 
 #[tokio::test]
 async fn withdraw_without_fee_keeps_instruction_26_actions() {
     let mut fx = Fixture::new("withdraw_without_fee_keeps_instruction_26_actions").await;
-    fx.send(&[fx.withdraw_ix(None)], "wd_shuttle_fee::no_fee")
-        .await
-        .unwrap();
+    let requested_validator = utils::test_pubkey("wd_shuttle_fee::explicit_validator");
+    let mut withdraw = fx.withdraw_ix(None);
+    withdraw.data.extend_from_slice(requested_validator.as_ref());
+    fx.send(&[withdraw], "wd_shuttle_fee::no_fee").await.unwrap();
 
-    let actions = fx.stored_actions().await;
+    let (validator, actions) = fx.stored_actions().await;
+    assert_eq!(validator, requested_validator);
     assert_eq!(actions.len(), 3, "shuttle funding, undelegate, close");
     assert_eq!(actions[0], fx.transfer_action(fx.ata(fx.shuttle().0), AMOUNT));
+    let (program_id, metas, data) = &actions[1];
+    assert_sponsored_close_data(data, validator);
+    let fee_payer = metas[9].0;
+    let initial_balance = 10_000_000;
+    fx.context.set_account(
+        &fee_payer,
+        &Account {
+            lamports: initial_balance,
+            owner: PROGRAM,
+            ..Account::default()
+        }
+        .into(),
+    );
+    // A direct caller can supply every public key but cannot sign for eSPL's rent PDA.
+    let direct_close = Instruction {
+        program_id: *program_id,
+        accounts: metas
+            .iter()
+            .map(|&(pubkey, signer, writable)| AccountMeta {
+                pubkey,
+                is_writable: writable,
+                is_signer: signer && pubkey == fx.payer.pubkey(),
+            })
+            .collect(),
+        data: data.clone(),
+    };
+    assert_eq!(
+        fx.send(&[direct_close], "wd_shuttle_fee::unauthorized_close")
+            .await
+            .unwrap_err(),
+        TransactionError::InstructionError(0, InstructionError::MissingRequiredSignature),
+    );
+    assert_eq!(
+        fx.context.banks_client.get_balance(fee_payer).await.unwrap(),
+        initial_balance
+    );
 }
 
 #[tokio::test]

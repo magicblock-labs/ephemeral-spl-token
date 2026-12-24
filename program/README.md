@@ -35,6 +35,19 @@ Shuttle flows combine setup, vault deposits or withdrawals, delegation, and
 post-delegation actions. A merge moves shuttle wallet tokens into the destination
 token account; cleanup and base-chain settlement are separate actions.
 
+Before enabling shuttle withdrawals, provision one close fee payer per validator.
+From the repository root, run the following command with the base RPC URL, ER
+validator identity, operator keypair path and initial funding in lamports.
+
+```sh
+node api/scripts/provision-shuttle-fee-payer.js "$BASE_RPC" "$VALIDATOR" "$OPERATOR_KEYPAIR" "$LAMPORTS"
+```
+
+The command funds and delegates the printed address in one transaction. Monitor
+its SOL balance on that ER and replenish it by transferring SOL to the same
+address on the ER from a funded, delegated wallet. Each withdrawal uses this
+account to pay the validator for running its base-chain close action.
+
 ### Queued private payments
 
 Encrypted destination and timing parameters pass into delegated execution, where

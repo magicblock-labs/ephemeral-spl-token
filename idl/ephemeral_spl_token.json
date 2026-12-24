@@ -623,7 +623,8 @@
       ],
       "docs": [
         "Commits and undelegates a shuttle wallet ATA, then schedules shuttle close/refund handling.",
-        "Instruction data: empty, or [0] escrow index. Omitting the byte uses the default escrow slot."
+        "An empty payload selects the default escrow index. Ordinary closes may supply one escrow index byte. Stash closes supply the index, a 32-byte user key, and a bump.",
+        "A sponsored withdrawal supplies the 32-byte validator key and uses the default escrow index. The rent PDA signs and the final two writable accounts are the validator's shuttle fee payer and Magic fee vault."
       ],
       "accounts": [
         {
