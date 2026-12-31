@@ -6,6 +6,7 @@ use ephemeral_spl_interface::{
     },
 };
 use pinocchio::{error::ProgramError, AccountView, ProgramResult};
+use solana_instruction::{syscalls::get_stack_height, TRANSACTION_LEVEL_STACK_HEIGHT};
 use wheels::layout::Decodable as _;
 
 #[cfg(feature = "logging")]
@@ -148,7 +149,7 @@ fn validate_common(
     mint: &AccountView,
     queue_header: &TransferQueueHeader,
 ) -> ProgramResult {
-    if !callback_signer.is_signer() {
+    if !callback_signer.is_signer() || get_stack_height() != TRANSACTION_LEVEL_STACK_HEIGHT + 1 {
         debug_log!("Missing authority to execute callback!");
         return Err(ProgramError::MissingRequiredSignature);
     }

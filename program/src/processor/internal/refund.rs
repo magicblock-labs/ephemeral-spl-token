@@ -9,6 +9,7 @@ use ephemeral_spl_interface::{
 };
 use pinocchio::{error::ProgramError, AccountView, ProgramResult};
 use solana_address::Address;
+use solana_instruction::{syscalls::get_stack_height, TRANSACTION_LEVEL_STACK_HEIGHT};
 use wheels::{layout::Encodable as _, variable_offset_layout};
 
 use crate::{
@@ -42,7 +43,7 @@ impl<'a> RefundOnFailureAccounts<'a> {
         magic_context_info: &'a AccountView,
         magic_program_info: &'a AccountView,
     ) -> Result<Self, ProgramError> {
-        if !callback_signer.is_signer() {
+        if !callback_signer.is_signer() || get_stack_height() != TRANSACTION_LEVEL_STACK_HEIGHT + 1 {
             debug_log!("Missing authority to execute callback!");
             return Err(ProgramError::MissingRequiredSignature);
         }
