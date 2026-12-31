@@ -12,7 +12,7 @@ use crate::{
     instruction::ESplInternalInstruction,
     processor::internal::{
         get_associated_token_address, read_token_account, shuttle_delegation::DEFAULT_ESCROW_INDEX,
-        unwrap_pda::NATIVE_MINT, validate_token_account,
+        shuttle_fee::SponsoredClose, unwrap_pda::NATIVE_MINT, validate_token_account,
     },
 };
 
@@ -44,8 +44,10 @@ struct CloseStashForward {
 /// Instruction Data: optional escrow_index (u8), optionally followed by
 /// `[user(32) | stash_bump(1)]` for the stash close path. In that path the
 /// executor is the stash PDA and account 1 is the rent sink.
+/// A 32-byte validator key selects a sponsored close using the default escrow index.
+/// Account 1 must then sign as the rent PDA, and accounts 9 and 10 supply the fee payer and vault.
 ///
-pub fn process_async_shuttle_close(accounts: &[AccountView], instruction_data: &[u8]) -> ProgramResult {
+pub(crate) fn process_async_shuttle_close(accounts: &[AccountView], instruction_data: &[u8]) -> ProgramResult {
     let head_accounts = match accounts.len() {
         9 | 11 => &accounts[..9],
         _ => return Err(ProgramError::NotEnoughAccountKeys),
@@ -62,7 +64,13 @@ pub fn process_async_shuttle_close(accounts: &[AccountView], instruction_data: &
         magic_program,
     ] = require_n_accounts!(head_accounts, 9);
 
-    let (escrow_index, close_stash_seeds) = parse_instruction_data(instruction_data)?;
+    let (escrow_index, close_stash_seeds, fee) = if let Ok(validator) = Address::try_from(instruction_data) {
+        let fee = SponsoredClose::parse(accounts, validator)?;
+        (DEFAULT_ESCROW_INDEX, None, Some(fee))
+    } else {
+        let (escrow_index, stash) = parse_instruction_data(instruction_data)?;
+        (escrow_index, stash, None)
+    };
     if close_stash_seeds.is_some() && accounts.len() == 11 {
         require_eq_keys!(accounts[9].address(), executor.address(), ProgramError::InvalidSeeds);
         require_eq_keys!(
@@ -142,6 +150,7 @@ pub fn process_async_shuttle_close(accounts: &[AccountView], instruction_data: &
         close_stash.as_ref(),
         &shuttle.owner,
         deliver_native,
+        fee,
     )
 }
 
@@ -180,6 +189,7 @@ fn schedule_shuttle_close_after_undelegate(
     close_stash: Option<&CloseStashForward>,
     owner: &Address,
     deliver_native: bool,
+    fee: Option<SponsoredClose<'_>>,
 ) -> ProgramResult {
     let (vault_info, _) = Address::find_program_address(&[mint.as_ref()], &crate::ID);
     let vault_token_info = get_associated_token_address(&vault_info, mint, token_program_info.address());
@@ -244,10 +254,20 @@ fn schedule_shuttle_close_after_undelegate(
     let committed_accounts = [shuttle_wallet_ata_info.clone()];
     let mut intent_bundle_data = [0u8; INTENT_BUNDLE_DATA_BUF_SIZE];
 
-    MagicIntentBundleBuilder::new(executor.clone(), magic_context.clone(), magic_program.clone())
+    let payer = fee.as_ref().map_or(executor, |fee| fee.payer);
+    let bundle = MagicIntentBundleBuilder::new(payer.clone(), magic_context.clone(), magic_program.clone())
         .commit_and_undelegate(&committed_accounts)
         .add_post_undelegate_actions(&close_handler)
-        .build_and_invoke(&mut intent_bundle_data)
+        .fold();
+    if let Some(fee) = &fee {
+        bundle.magic_fee_vault(fee.vault.clone()).build_and_invoke_signed(
+            &mut intent_bundle_data,
+            &[pinocchio::cpi::Signer::from(&fee.signer_seeds())],
+        )?;
+        fee.check_rent_reserve()
+    } else {
+        bundle.build_and_invoke(&mut intent_bundle_data)
+    }
 }
 
 #[inline(always)]

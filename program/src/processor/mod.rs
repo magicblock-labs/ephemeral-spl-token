@@ -7,6 +7,7 @@ pub(crate) mod create_ephemeral_ata_permission;
 pub(crate) mod delegate_ephemeral_ata;
 pub(crate) mod delegate_ephemeral_ata_permission;
 pub(crate) mod delegate_shuttle;
+pub(crate) mod delegate_shuttle_fee_payer;
 pub(crate) mod delegate_transfer_queue;
 pub(crate) mod async_shuttle_transfer;
 pub(crate) mod async_queued_private_transfer;
@@ -54,6 +55,7 @@ pub(crate) use create_ephemeral_ata_permission::process_create_ephemeral_ata_per
 pub(crate) use delegate_ephemeral_ata::process_delegate_ephemeral_ata;
 pub(crate) use delegate_ephemeral_ata_permission::process_delegate_ephemeral_ata_permission;
 pub(crate) use delegate_shuttle::process_delegate_shuttle;
+pub(crate) use delegate_shuttle_fee_payer::process_delegate_shuttle_fee_payer;
 pub(crate) use delegate_transfer_queue::process_delegate_transfer_queue;
 pub(crate) use async_shuttle_transfer::process_async_shuttle_transfer;
 pub(crate) use async_queued_private_transfer::process_async_queued_private_transfer;

@@ -6,13 +6,14 @@ use dlp_api::args::PostDelegationActions;
 use ephemeral_rollups_pinocchio::{
     consts::{BUFFER, DELEGATION_PROGRAM_ID, MAGIC_CONTEXT_ID, MAGIC_PROGRAM_ID, MAX_POST_DELEGATION_SIGNERS},
     instruction::fill_seeds,
+    pda::magic_fee_vault_pda_from_validator,
     types::{DelegateAccountArgs, DelegateConfig},
     utils::{close_pda_acc, make_seed_buf},
 };
 use ephemeral_spl_interface::{
+    args::CloseStashArgsView,
     debug_log,
     instruction::ESplInstruction,
-    args::CloseStashArgsView,
     require, require_eq_keys, require_owned_by,
     state::{
         ephemeral_ata::EphemeralAta, load_initialized, load_mut_initialized, shuttle_ephemeral_ata::ShuttleMetadata,
@@ -31,6 +32,7 @@ use solana_pubkey::Pubkey;
 use crate::processor::internal::{
     ephemeral_ata::initialize_shuttle_with_sponsor,
     rent_pda::{RENT_PDA, RENT_PDA_BUMP, RENT_PDA_SEED},
+    shuttle_fee,
     token_vault::transfer_to_vault_for_mint,
 };
 
@@ -343,8 +345,14 @@ pub(crate) fn async_shuttle_close_action(
         accounts.shuttle_wallet_ata_info.address(),
         accounts.owner_source_token_info.address(),
         accounts.token_program_info.address(),
-        close_stash,
+        close_stash.map_or(ShuttleClose::Plain, ShuttleClose::Stash),
     )
+}
+
+pub(crate) enum ShuttleClose<'a> {
+    Plain,
+    Stash(CloseStashArgsView<'a>),
+    SponsoredWithdrawal { validator: Option<&'a Address> },
 }
 
 pub(crate) fn build_async_shuttle_close_instruction(
@@ -355,11 +363,13 @@ pub(crate) fn build_async_shuttle_close_instruction(
     shuttle_wallet_ata: &Address,
     refund_token: &Address,
     token_program: &Address,
-    close_stash: Option<CloseStashArgsView<'_>>,
+    close: ShuttleClose<'_>,
 ) -> Instruction {
-    let accounts = alloc::vec![
+    // The rent PDA authorizes charging the withdrawal's fee payer on the rollup.
+    let rent_signs = matches!(close, ShuttleClose::SponsoredWithdrawal { .. });
+    let mut accounts = alloc::vec![
         AccountMeta::new_readonly(*payer, true), // TODO: can be removed, or passed as pubkey
-        AccountMeta::new_readonly(*rent_pda, false), // TODO (snawaz): can be passed as pubkey
+        AccountMeta::new_readonly(*rent_pda, rent_signs),
         AccountMeta::new_readonly(*shuttle, false),
         AccountMeta::new_readonly(*shuttle_eata, false),
         AccountMeta::new(*shuttle_wallet_ata, false),
@@ -369,11 +379,21 @@ pub(crate) fn build_async_shuttle_close_instruction(
         AccountMeta::new_readonly(Pubkey::from(MAGIC_PROGRAM_ID.to_bytes()), false),
     ];
     let mut data = ESplInstruction::AsyncShuttleClose.to_vec();
-    if let Some(close) = close_stash {
-        // Explicit escrow_index byte: the parser would otherwise consume `user[0]` as it.
-        data.push(DEFAULT_ESCROW_INDEX);
-        data.extend_from_slice(close.user().as_ref());
-        data.push(close.stash_bump());
+    match close {
+        ShuttleClose::Plain => {}
+        ShuttleClose::Stash(stash) => {
+            // Explicit escrow_index byte: the parser would otherwise consume `user[0]` as it.
+            data.push(DEFAULT_ESCROW_INDEX);
+            data.extend_from_slice(stash.user().as_ref());
+            data.push(stash.stash_bump());
+        }
+        ShuttleClose::SponsoredWithdrawal { validator } => {
+            let default_validator = Address::new_from_array(dlp_api::consts::DEFAULT_VALIDATOR_IDENTITY.to_bytes());
+            let validator = validator.unwrap_or(&default_validator);
+            accounts.push(AccountMeta::new(shuttle_fee::fee_payer(validator).0, false));
+            accounts.push(AccountMeta::new(magic_fee_vault_pda_from_validator(validator), false));
+            data.extend_from_slice(validator.as_ref());
+        }
     }
     Instruction {
         program_id: crate::ID,
@@ -573,4 +593,36 @@ fn cpi_delegate_with_actions_from_sponsor(
         &account_refs[..num_accounts],
         signers,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use ephemeral_spl_interface::args::CloseStashArgs;
+    use wheels::layout::{Decodable, Encodable};
+
+    use super::*;
+
+    #[test]
+    fn plain_and_stash_closes_use_the_same_nine_accounts() {
+        let [payer, rent, shuttle, eata, ata, refund, token] =
+            core::array::from_fn(|i| Address::new_from_array([i as u8; 32]));
+        let build =
+            |close| build_async_shuttle_close_instruction(&payer, &rent, &shuttle, &eata, &ata, &refund, &token, close);
+        let plain = build(ShuttleClose::Plain);
+        assert_eq!(plain.data, ESplInstruction::AsyncShuttleClose.to_vec());
+        assert_eq!(plain.accounts.len(), 9);
+        assert_eq!(plain.accounts[1], AccountMeta::new_readonly(rent, false));
+
+        let stash_args = CloseStashArgs {
+            user: payer,
+            stash_bump: 7,
+        }
+        .encode()
+        .unwrap();
+        let stash = build(ShuttleClose::Stash(CloseStashArgs::decode(&stash_args).unwrap()));
+        assert_eq!(stash.accounts, plain.accounts);
+        let mut expected = ESplInstruction::AsyncShuttleClose.with_data(&[DEFAULT_ESCROW_INDEX]);
+        expected.extend_from_slice(&stash_args);
+        assert_eq!(stash.data, expected);
+    }
 }

@@ -11,6 +11,7 @@ pub(crate) mod queue_authorized_action;
 pub(crate) mod refund;
 pub(crate) mod rent_pda;
 pub(crate) mod shuttle_delegation;
+pub(crate) mod shuttle_fee;
 pub(crate) mod token;
 pub(crate) mod token_vault;
 pub(crate) mod transfer_queue_refill;
