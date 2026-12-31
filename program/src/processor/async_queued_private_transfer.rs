@@ -108,12 +108,13 @@ pub fn process_async_queued_private_transfer(accounts: &[AccountView], instructi
 
     let close_stash = Option::<CloseStashArgs>::decode(remaining)?;
     if let Some(close_stash_view) = close_stash.as_ref() {
-        let derived_stash_pda = StashPda::derive_pda(
-            close_stash_view.user(),
-            mint_info.address(),
-            close_stash_view.stash_bump(),
-        )?;
+        let (derived_stash_pda, canonical_bump) = StashPda::find_pda(close_stash_view.user(), mint_info.address());
+        require!(
+            close_stash_view.stash_bump() == canonical_bump,
+            ProgramError::InvalidSeeds
+        );
         require_eq_keys!(payer_info.address(), &derived_stash_pda, ProgramError::InvalidSeeds);
+        require_eq_keys!(owner_info.address(), &derived_stash_pda, ProgramError::InvalidSeeds);
     }
 
     let common_accounts = AsyncShuttleAccounts {
@@ -194,10 +195,12 @@ pub fn process_async_queued_private_transfer(accounts: &[AccountView], instructi
     );
 
     let actions = {
+        let refund_owner = close_stash.as_ref().map(|close| close.user());
         let private_transfer = private_transfer_action_encrypted(
             &common_accounts,
             queue_info,
             &queue_vault_ata,
+            refund_owner,
             args.encrypted_destination(),
             args.encrypted_data_suffix(),
             private_transfer_amount,
@@ -249,6 +252,7 @@ fn private_transfer_action_encrypted(
     common_accounts: &AsyncShuttleAccounts<'_>,
     queue_info: &AccountView,
     queue_vault_ata: &Address,
+    refund_owner: Option<&Address>,
     encrypted_destination: &[u8; 80],
     encrypted_data_suffix: &[u8],
     amount: u64,
@@ -259,12 +263,12 @@ fn private_transfer_action_encrypted(
         encrypted_destination[2],
     ];
     let group_id = u32::from(group_id_raw[0]) | (u32::from(group_id_raw[1]) << 8) | (u32::from(group_id_raw[2]) << 16);
-    let group_receipt_info =
-        derive_group_receipt_id(queue_info.address(), common_accounts.owner_info.address(), group_id).0;
+    let source_owner = refund_owner.unwrap_or(common_accounts.owner_info.address());
+    let group_receipt_info = derive_group_receipt_id(queue_info.address(), source_owner, group_id).0;
     // Cleartext is fine: the permission PDA derives from the receipt address,
     // which is already cleartext below, and reveals nothing further.
     let group_receipt_permission = permission_pda_from_permissioned_account(&group_receipt_info);
-    Ok(PostDelegationActions {
+    let mut actions = PostDelegationActions {
         inserted_signers: 0,
         inserted_non_signers: 0,
         // The rent PDA signs only this bundle: it authorizes ix 16 to sponsor the
@@ -312,7 +316,19 @@ fn private_transfer_action_encrypted(
                 suffix: EncryptedBuffer::new(encrypted_data_suffix.into()),
             },
         }],
-    })
+    };
+    if let Some(refund_owner) = refund_owner {
+        let index = (actions.signers.len() + actions.non_signers.len()) as u8;
+        actions
+            .non_signers
+            .push(MaybeEncryptedPubkey::ClearText(refund_owner.to_bytes()));
+        actions.instructions[0]
+            .accounts
+            .push(MaybeEncryptedAccountMeta::ClearText(
+                compact::AccountMeta::new_readonly(index, false),
+            ));
+    }
+    Ok(actions)
 }
 
 #[inline(always)]

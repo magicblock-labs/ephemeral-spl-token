@@ -9,6 +9,7 @@ use ephemeral_spl_interface::{
     args::DepositAndQueueTransferArgs,
     require, require_eq_keys, require_n_accounts_with_optionals,
     state::{
+        stash::StashPda,
         stealth_pool::StealthPool,
         transfer_queue::{
             queue_len_and_bump_for_mint_with_capacity, queue_peek_next_task_id_from_data, queue_push_from_data,
@@ -68,6 +69,12 @@ const MILLIS_PER_SECOND: u64 = 1_000;
 ///  0-13: same as above.
 ///  14: [signer]           - PDA     : Global rent PDA.
 ///
+/// Accounts (16-account shape — scheduled private transfer originating from a
+/// stash PDA, recording the user as receipt/refund source instead of the stash):
+///
+///  0-14: same as above.
+///  15: []                 - Any     : Receipt/refund source owner (user of the stash PDA).
+///
 /// The create-ATA flag never comes from the caller. Only the rent PDA can
 /// authorize it, and the program signs as the rent PDA only in the bundle of a
 /// sponsored private transfer (ix 25/31), whose setup fee prepays one recipient
@@ -98,23 +105,17 @@ pub fn process_deposit_and_queue_transfer(accounts: &[AccountView], instruction_
         optional_accounts,
     ) = require_n_accounts_with_optionals!(accounts, 12);
 
-    // Only the 12-, 14- and 15-account shapes are valid: a partial permission
+    // Only the 12-, 14-, 15- and 16-account shapes are valid: a partial permission
     // pair must fail loudly rather than silently create an unprotected receipt.
-    let (receipt_permission, sponsor) = match optional_accounts {
-        [] => (None, None),
-        [permission_info, permission_program] => (
+    let (receipt_permission, sponsor, refund_owner) = match optional_accounts {
+        [] => (None, None, None),
+        [permission_info, permission_program, rest @ ..] if rest.len() <= 2 => (
             Some(GroupReceiptPermissionAccounts {
                 permission_info,
                 permission_program,
             }),
-            None,
-        ),
-        [permission_info, permission_program, sponsor_info] => (
-            Some(GroupReceiptPermissionAccounts {
-                permission_info,
-                permission_program,
-            }),
-            Some(sponsor_info),
+            rest.first(),
+            rest.get(1),
         ),
         [_] => return Err(ProgramError::NotEnoughAccountKeys),
         _ => return Err(EphemeralSplError::TooManyAccountKeys.into()),
@@ -122,9 +123,18 @@ pub fn process_deposit_and_queue_transfer(accounts: &[AccountView], instruction_
 
     let args = DepositAndQueueTransferArgs::decode(instruction_data)?;
 
+    let source_owner = match refund_owner {
+        Some(owner) => {
+            let (derived_stash, _) = StashPda::find_pda(owner.address(), mint_info.address());
+            require_eq_keys!(&derived_stash, user_authority.address(), ProgramError::InvalidSeeds);
+            owner
+        }
+        None => user_authority,
+    };
+
     let group_id = args.group_id_u32();
     let (group_receipt, group_receipt_bump) =
-        derive_group_receipt_id(queue_info.address(), user_authority.address(), group_id);
+        derive_group_receipt_id(queue_info.address(), source_owner.address(), group_id);
 
     require!(
         group_receipt.eq(group_receipt_info.address()),
@@ -221,7 +231,7 @@ pub fn process_deposit_and_queue_transfer(accounts: &[AccountView], instruction_
         )?;
     }
 
-    let source = *user_authority.address();
+    let source = *source_owner.address();
     let client_ref_id = args.client_ref_id().unwrap_or(0);
     let split_plan = build_split_plan(amount, split, decimals)?;
     // Both bits are the program's to set: the create-ATA flag (see the
@@ -307,7 +317,7 @@ pub fn process_deposit_and_queue_transfer(accounts: &[AccountView], instruction_
         &GroupReceiptAccounts {
             queue_info,
             group_receipt_info,
-            source: user_authority,
+            source: source_owner,
             magic_vault,
             magic_program,
             permission: receipt_permission,

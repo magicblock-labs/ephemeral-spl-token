@@ -1,7 +1,7 @@
 use bytemuck::Zeroable;
 use ephemeral_spl_interface::{
-    instruction,
     args::{DepositAndQueueTransferArgs, UpdateStealthPoolArgs},
+    instruction,
     state::{
         group_receipt::GroupReceiptHeader,
         shuttle_ephemeral_ata::ShuttleMetadata,
@@ -1348,5 +1348,30 @@ async fn deposit_and_queue_transfer_rejects_a_wrong_sponsor_account() {
     assert_eq!(
         process(&mut fixture, ix).await.unwrap_err(),
         TransactionError::InstructionError(0, InstructionError::InvalidSeeds)
+    );
+}
+
+/// Account 15 (source override for stash-backed scheduled transfers) must match
+/// `StashPda(source_owner, mint) == user_authority`, and extra accounts beyond 16 fail.
+#[tokio::test]
+#[serial]
+async fn deposit_and_queue_transfer_validates_source_override_account() {
+    let mut fixture = setup_fixture_with_acl_mock(None).await;
+    let wrong_source_owner = utils::test_pubkey("deposit_and_queue::wrong_source_owner");
+
+    let mut ix = build_with_sponsor_account(&mut fixture, rent_pda(), 1, 1);
+    ix.accounts.push(AccountMeta::new_readonly(wrong_source_owner, false));
+    assert_eq!(
+        process(&mut fixture, ix.clone()).await.unwrap_err(),
+        TransactionError::InstructionError(0, InstructionError::InvalidSeeds)
+    );
+
+    ix.accounts.push(AccountMeta::new_readonly(rent_pda(), false));
+    assert_eq!(
+        process(&mut fixture, ix).await.unwrap_err(),
+        TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(ephemeral_spl_interface::error::EphemeralSplError::TooManyAccountKeys as u32)
+        )
     );
 }
