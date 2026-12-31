@@ -30,7 +30,7 @@ pinocchio-log = { workspace = true }
 pinocchio-system = { workspace = true }
 pinocchio-token-2022 = { workspace = true }
 pinocchio-associated-token-account = { workspace = true }
-solana-instruction = { workspace = true }
+solana-instruction = { workspace = true, features = ["syscalls"] }
 solana-address = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-signature = { workspace = true }
