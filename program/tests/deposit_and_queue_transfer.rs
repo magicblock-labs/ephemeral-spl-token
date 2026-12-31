@@ -3,7 +3,7 @@ use ephemeral_spl_interface::{
     instruction,
     args::{DepositAndQueueTransferArgs, UpdateStealthPoolArgs},
     state::{
-        group_receipt::GroupReceiptHeader,
+        group_receipt::{GroupReceipt, GroupReceiptHeader, TransferReceipt},
         shuttle_ephemeral_ata::ShuttleMetadata,
         stealth_pool::{StealthPool, StealthPoolFlags},
         transfer_queue::{
@@ -483,6 +483,11 @@ async fn deposit_and_queue_transfer_transfers_once_and_enqueues_split_items() {
     assert_eq!(receipt_header.id(), group_id);
     assert_eq!(receipt_header.splits(), split);
     assert_eq!(receipt_header.transfer_completed(), 0);
+
+    let mut receipt_data = receipt_acc.data.clone();
+    let mut receipt = unsafe { GroupReceipt::from_data_mut(&mut receipt_data) }.unwrap();
+    assert!(receipt.record_transfer(TransferReceipt::new(None, 11, true)).is_err());
+    assert!(receipt.record_transfer(TransferReceipt::new(None, 10, true)).is_ok());
 }
 
 #[tokio::test]

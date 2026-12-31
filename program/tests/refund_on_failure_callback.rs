@@ -1,6 +1,9 @@
 use ephemeral_rollups_pinocchio::consts::{MAGIC_CONTEXT_ID, MAGIC_PROGRAM_ID};
 use ephemeral_spl_interface::{
-    state::transfer_queue::{HEADER_LEN, QUEUE_SEED, TRANSFER_QUEUE_VERSION},
+    state::{
+        group_receipt::{GroupReceipt, GroupReceiptHeader, TransferReceipt},
+        transfer_queue::{HEADER_LEN, QUEUE_SEED, TRANSFER_QUEUE_VERSION},
+    },
     ID as PROGRAM,
 };
 use magicblock_magic_program_api::{instruction::CallbackInstruction, pda::CALLBACK_SIGNER, CALLBACK_PROGRAM_ID};
@@ -17,7 +20,7 @@ use utils::TestInternalInstruction as internal;
 use wheels::{layout::Encodable, variable_offset_layout};
 
 use crate::common::{
-    callback_mock,
+    acl_mock, callback_mock,
     callback_mock::take_execute_callbacks,
     magic_mock,
     magic_mock::{take_captured_action_callbacks, take_captured_intent_bundles},
@@ -63,9 +66,25 @@ fn queue_account_data(mint: Pubkey, validator: Pubkey, bump: u8) -> Vec<u8> {
     data
 }
 
+const GROUP_ID: u32 = 1;
+const AMOUNT: u64 = 1_000;
+
+/// A receipt whose only transfer failed and awaits a refund.
+fn receipt_account_data(bump: u8, retries_left: u8) -> Vec<u8> {
+    let mut data = vec![0u8; GroupReceipt::required_size(1)];
+    data[..GroupReceiptHeader::SIZE].copy_from_slice(bytemuck::bytes_of(&GroupReceiptHeader::new(GROUP_ID, bump, 1)));
+    let mut receipt = unsafe { GroupReceipt::from_data_mut(&mut data) }.unwrap();
+    receipt.set_amount(AMOUNT);
+    receipt
+        .record_transfer(TransferReceipt::new(None, AMOUNT, false).with_refund_retries(retries_left))
+        .ok()
+        .unwrap();
+    data
+}
+
 /// Common fixture: ProgramTest context with queue, magic_fee_vault, and magic_context accounts.
 /// Returns (context, validator, mint, queue, magic_fee_vault, refund_destination_owner).
-async fn setup_context() -> (
+async fn setup_context(retries_left: u8) -> (
     solana_program_test::ProgramTestContext,
     Keypair,
     Pubkey,
@@ -87,6 +106,7 @@ async fn setup_context() -> (
     pt.add_program("ephemeral_token_program", PROGRAM, None);
     magic_mock::add_mock(&mut pt);
     callback_mock::add_mock(&mut pt);
+    acl_mock::add_mock(&mut pt);
 
     let queue_data = queue_account_data(mint, validator.pubkey(), queue_bump);
     pt.add_account(
@@ -146,9 +166,23 @@ async fn setup_context() -> (
         },
     );
 
+    let (receipt, receipt_bump) = utils::derive_group_receipt(queue, refund_destination_owner, GROUP_ID);
+    let receipt_data = receipt_account_data(receipt_bump, retries_left);
+    pt.add_account(
+        receipt,
+        SolanaAccount {
+            lamports: rent.minimum_balance(receipt_data.len()),
+            data: receipt_data,
+            owner: PROGRAM,
+            executable: false,
+            rent_epoch: 0,
+        },
+    );
+
     let ctx = pt.start_with_context().await;
 
     magic_mock::clear_all_captured(Pubkey::new_from_array(MAGIC_PROGRAM_ID.to_bytes()));
+    let _ = take_execute_callbacks();
 
     (ctx, validator, mint, queue, magic_fee_vault, refund_destination_owner)
 }
@@ -170,6 +204,11 @@ fn callback_ix(
             AccountMeta::new(magic_fee_vault, false),                   // 3: magic_fee_vault
             AccountMeta::new(MAGIC_CONTEXT_ID, false),                  // 4: magic_context
             AccountMeta::new_readonly(MAGIC_PROGRAM_ID, false),         // 5: magic_program
+            AccountMeta::new(
+                utils::derive_group_receipt(queue, refund_destination_owner, GROUP_ID).0,
+                false,
+            ), // 6: group_receipt
+            AccountMeta::new(utils::MAGIC_VAULT, false),                // 7: magic_vault
         ],
         data: callback_ix_data(ok, amount, retries_left),
     }
@@ -193,6 +232,10 @@ fn callback_executor_ix(
         retries_left,
     );
 
+    callback_executor_ix_from(validator, inner)
+}
+
+fn callback_executor_ix_from(validator: Pubkey, inner: Instruction) -> Instruction {
     let mut account_metas = vec![
         AccountMeta::new_readonly(validator, true),
         AccountMeta::new_readonly(CALLBACK_SIGNER, false),
@@ -216,7 +259,7 @@ fn callback_executor_ix(
 #[tokio::test]
 #[serial]
 async fn refund_on_failure_success_no_intent_bundle() {
-    let (ctx, validator, _mint, queue, magic_fee_vault, refund_destination_owner) = setup_context().await;
+    let (ctx, validator, _mint, queue, magic_fee_vault, refund_destination_owner) = setup_context(4).await;
     let magic_program = Pubkey::new_from_array(MAGIC_PROGRAM_ID.to_bytes());
 
     let ix = callback_executor_ix(
@@ -225,7 +268,7 @@ async fn refund_on_failure_success_no_intent_bundle() {
         queue,
         magic_fee_vault,
         true, // ok = true
-        500,
+        AMOUNT,
         4,
     );
 
@@ -245,6 +288,9 @@ async fn refund_on_failure_success_no_intent_bundle() {
 
     let action_callbacks = take_captured_action_callbacks(magic_program);
     assert!(action_callbacks.is_empty(), "expected no AddActionCallback on success");
+
+    let closes = magic_mock::take_captured_ephemeral_closes(magic_program);
+    assert_eq!(closes.len(), 1, "a settled receipt must be closed");
 }
 
 /// Failure case (ok=false): callback fires, intent bundle with one refund action is scheduled,
@@ -252,9 +298,8 @@ async fn refund_on_failure_success_no_intent_bundle() {
 #[tokio::test]
 #[serial]
 async fn refund_on_failure_schedules_intent_bundle() {
-    let (ctx, validator, _mint, queue, magic_fee_vault, refund_destination_owner) = setup_context().await;
+    let (ctx, validator, _mint, queue, magic_fee_vault, refund_destination_owner) = setup_context(4).await;
     let magic_program = Pubkey::new_from_array(MAGIC_PROGRAM_ID.to_bytes());
-    const AMOUNT: u64 = 1_000;
 
     let ix = callback_executor_ix(
         validator.pubkey(),
@@ -312,7 +357,7 @@ async fn refund_on_failure_schedules_intent_bundle() {
         vec![internal::RefundOnFailureCallback.discriminator()],
         "callback discriminator must be RefundOnFailureCallback (209)"
     );
-    assert_eq!(cb.compute_units, 100_000);
+    assert_eq!(cb.compute_units, 120_000);
 
     // Payload encodes amount (u64, 8 bytes) + retries_left (u8, 1 byte) = 9 bytes.
     // schedule_refund_on_failure decrements retries_left before encoding, so 4 → 3.
@@ -327,9 +372,8 @@ async fn refund_on_failure_schedules_intent_bundle() {
 #[tokio::test]
 #[serial]
 async fn refund_on_failure_retries_exhausted() {
-    let (ctx, validator, _mint, queue, magic_fee_vault, refund_destination_owner) = setup_context().await;
+    let (ctx, validator, _mint, queue, magic_fee_vault, refund_destination_owner) = setup_context(0).await;
     let magic_program = Pubkey::new_from_array(MAGIC_PROGRAM_ID.to_bytes());
-    const AMOUNT: u64 = 1_000;
 
     let ix = callback_executor_ix(
         validator.pubkey(),
@@ -352,4 +396,65 @@ async fn refund_on_failure_retries_exhausted() {
 
     let bundles = take_captured_intent_bundles(magic_program);
     assert!(bundles.is_empty(), "expected no intent bundle when retries exhausted");
+}
+
+/// A refund that the receipt does not record as owed is never scheduled.
+#[tokio::test]
+#[serial]
+async fn refund_on_failure_rejects_refund_not_owed() {
+    let (ctx, validator, _mint, queue, magic_fee_vault, source) = setup_context(4).await;
+    let magic_program = Pubkey::new_from_array(MAGIC_PROGRAM_ID.to_bytes());
+    let other = Keypair::new().pubkey();
+
+    let ix = |source, amount, retries_left| {
+        callback_executor_ix(
+            validator.pubkey(),
+            source,
+            queue,
+            magic_fee_vault,
+            false,
+            amount,
+            retries_left,
+        )
+    };
+    let mut wrong_source_inner = callback_ix(source, queue, magic_fee_vault, false, AMOUNT, 4);
+    wrong_source_inner.accounts[1].pubkey = other;
+    let wrong_source = callback_executor_ix_from(validator.pubkey(), wrong_source_inner);
+
+    for ix in [
+        ix(source, AMOUNT + 1, 4), // wrong amount
+        ix(source, AMOUNT, 3),     // wrong attempt
+        ix(other, AMOUNT, 4),      // no receipt
+        wrong_source,              // receipt of another source
+    ] {
+        let tx =
+            Transaction::new_signed_with_payer(&[ix], Some(&validator.pubkey()), &[&validator], ctx.last_blockhash);
+        ctx.banks_client.process_transaction(tx).await.unwrap_err();
+    }
+    assert!(take_captured_intent_bundles(magic_program).is_empty());
+}
+
+/// Settling a refund also closes the ACL permission of the receipt.
+#[tokio::test]
+#[serial]
+async fn refund_on_failure_success_closes_receipt_permission() {
+    let (mut ctx, validator, _mint, queue, magic_fee_vault, source) = setup_context(4).await;
+    acl_mock::clear_all_captured();
+    let (receipt, _) = utils::derive_group_receipt(queue, source, GROUP_ID);
+    let permission = utils::derive_group_receipt_permission(receipt);
+    utils::pre_create_receipt_permission(&mut ctx, permission);
+
+    let mut inner = callback_ix(source, queue, magic_fee_vault, true, AMOUNT, 4);
+    inner.accounts.push(AccountMeta::new(permission, false)); // 8: group_receipt_permission
+    inner
+        .accounts
+        .push(AccountMeta::new_readonly(utils::permission_program_id(), false)); // 9: permission_program
+    let ix = callback_executor_ix_from(validator.pubkey(), inner);
+
+    let tx = Transaction::new_signed_with_payer(&[ix], Some(&validator.pubkey()), &[&validator], ctx.last_blockhash);
+    ctx.banks_client.process_transaction(tx).await.unwrap();
+
+    assert_eq!(acl_mock::take_captured_ephemeral_permission_closes().len(), 1);
+    let magic_program = Pubkey::new_from_array(MAGIC_PROGRAM_ID.to_bytes());
+    assert_eq!(magic_mock::take_captured_ephemeral_closes(magic_program).len(), 1);
 }

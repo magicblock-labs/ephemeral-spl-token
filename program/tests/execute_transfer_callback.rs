@@ -83,11 +83,16 @@ fn queue_account_data(mint: Pubkey, validator: Pubkey, bump: u8) -> Vec<u8> {
     data
 }
 
+const RECEIPT_AMOUNT: u64 = 200;
+
 /// Build a pre-initialised group receipt buffer.
 fn receipt_account_data(group_id: u32, splits: u32, receipt_bump: u8) -> Vec<u8> {
     let mut data = vec![0u8; GroupReceipt::required_size(splits as usize)];
     let header = GroupReceiptHeader::new(group_id, receipt_bump, splits);
     data[..GroupReceiptHeader::SIZE].copy_from_slice(bytemuck::bytes_of(&header));
+    unsafe { GroupReceipt::from_data_mut(&mut data) }
+        .unwrap()
+        .set_amount(RECEIPT_AMOUNT);
     data
 }
 
@@ -471,4 +476,65 @@ async fn execute_callback_skips_permission_close_for_legacy_receipt() {
 
     let closes = take_captured_ephemeral_closes(MAGIC_PROGRAM_ID);
     assert_eq!(closes.len(), 1, "expected exactly one CloseEphemeralAccount CPI");
+}
+
+/// A failed last transfer keeps its receipt open until the refund settles, and
+/// the refund callback carries the receipt.
+#[tokio::test]
+#[serial]
+async fn execute_callback_keeps_receipt_open_while_refund_is_pending() {
+    let group_id: u32 = 1;
+    let (ctx, validator, mint, queue, receipt, vault, vault_token, source) = setup_context(group_id, 1).await;
+
+    let ix = callback_executor_ix(
+        validator.pubkey(),
+        receipt,
+        queue,
+        vault,
+        mint,
+        vault_token,
+        source,
+        false,
+        RECEIPT_AMOUNT,
+        group_id,
+    );
+    let tx = Transaction::new_signed_with_payer(&[ix], Some(&validator.pubkey()), &[&validator], ctx.last_blockhash);
+    ctx.banks_client.process_transaction(tx).await.unwrap();
+
+    assert!(take_captured_ephemeral_closes(MAGIC_PROGRAM_ID).is_empty());
+    let mut data = ctx.banks_client.get_account(receipt).await.unwrap().unwrap().data;
+    let mut group_receipt = unsafe { GroupReceipt::from_data_mut(&mut data) }.unwrap();
+    assert!(!group_receipt.is_settled());
+
+    let callbacks = magic_mock::take_captured_action_callbacks(MAGIC_PROGRAM_ID);
+    assert_eq!(callbacks.len(), 1);
+    let refund = &callbacks[0].args;
+    assert_eq!(refund.accounts.len(), 8);
+    assert_eq!(refund.accounts[6].pubkey.to_bytes(), receipt.to_bytes());
+    group_receipt
+        .record_refund(RECEIPT_AMOUNT, refund.payload[8], true)
+        .expect("the scheduled callback must match the receipt");
+}
+
+#[tokio::test]
+#[serial]
+async fn execute_callback_rejects_amount_above_deposit() {
+    let group_id: u32 = 1;
+    let (ctx, validator, mint, queue, receipt, vault, vault_token, source) = setup_context(group_id, 1).await;
+
+    let ix = callback_executor_ix(
+        validator.pubkey(),
+        receipt,
+        queue,
+        vault,
+        mint,
+        vault_token,
+        source,
+        false,
+        RECEIPT_AMOUNT + 1,
+        group_id,
+    );
+    let tx = Transaction::new_signed_with_payer(&[ix], Some(&validator.pubkey()), &[&validator], ctx.last_blockhash);
+    ctx.banks_client.process_transaction(tx).await.unwrap_err();
+    assert!(magic_mock::take_captured_intent_bundles(MAGIC_PROGRAM_ID).is_empty());
 }
