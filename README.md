@@ -106,7 +106,9 @@ make test
 
 See the [development guide](docs/development.md) for prerequisites,
 live-validator testing, and compute-unit comparisons. Maintainers deploy through
-the [Squads upgrade workflow](docs/upgrades.md).
+the [Squads upgrade workflow](docs/upgrades.md). See the
+[Rust release process](docs/releases/process.md) for independent program and
+interface versions, tags, and publication.
 
 ## 🧩 Repository map
 

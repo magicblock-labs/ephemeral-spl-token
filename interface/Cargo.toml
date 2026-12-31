@@ -1,7 +1,10 @@
 [package]
 name = "ephemeral-spl-interface"
 version = "0.1.0"
-description = "Shared crate with the Ephemeral SPL program ID"
+description = "Public Rust interface for the Ephemeral SPL Token program"
+homepage = "https://www.magicblock.gg/"
+readme = "README.md"
+keywords = ["solana", "spl-token", "ephemeral-rollups"]
 authors = { workspace = true }
 repository = { workspace = true }
 license = { workspace = true }

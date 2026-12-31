@@ -1,0 +1,89 @@
+name: Publish Ephemeral SPL Interface
+
+on:
+  release:
+    types: [published]
+  push:
+    branches:
+      - "release/v*"
+    paths:
+      - "interface/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/publish-interface-crate.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: 1.96.1
+
+jobs:
+  check-and-publish:
+    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'ephemeral-spl-interface@v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate published release tag
+        if: github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import tomllib
+
+          with open("interface/Cargo.toml", "rb") as manifest:
+              package = tomllib.load(manifest)["package"]
+          if package["name"] != "ephemeral-spl-interface":
+              raise SystemExit("::error::Interface package name must remain ephemeral-spl-interface")
+          version = package["version"]
+          expected = f"ephemeral-spl-interface@v{version}"
+          actual = os.environ["RELEASE_TAG"]
+          if actual != expected:
+              raise SystemExit(f"::error::Release tag {actual!r} must match {expected!r}")
+          PY
+
+          git fetch origin main:refs/remotes/origin/main
+          tag_commit="$(git rev-parse "${RELEASE_TAG}^{commit}")"
+          if ! git merge-base --is-ancestor "$tag_commit" refs/remotes/origin/main; then
+            echo "::error::Release tag must point to a commit reachable from main."
+            exit 1
+          fi
+
+      - name: Install Rust
+        run: rustup toolchain install ${{ env.RUST_VERSION }} --profile minimal --component rustfmt --component clippy
+
+      - name: Check formatting
+        run: cargo +${{ env.RUST_VERSION }} fmt --manifest-path interface/Cargo.toml -- --check
+
+      - name: Run Clippy
+        run: cargo +${{ env.RUST_VERSION }} clippy --locked --manifest-path interface/Cargo.toml --all-targets -- --deny=warnings
+
+      - name: Run interface tests
+        run: |
+          cargo +${{ env.RUST_VERSION }} test --locked --manifest-path interface/Cargo.toml
+          cargo +${{ env.RUST_VERSION }} test --locked --manifest-path interface/Cargo.toml --no-default-features --features logging
+          cargo +${{ env.RUST_VERSION }} test --locked --manifest-path interface/Cargo.toml --no-default-features --features no-fees
+          cargo +${{ env.RUST_VERSION }} test --locked --manifest-path interface/Cargo.toml --no-default-features --features "logging no-fees"
+
+      - name: Dry-run crate publication
+        if: github.event_name != 'release'
+        run: cargo +${{ env.RUST_VERSION }} publish --locked --manifest-path interface/Cargo.toml --dry-run
+
+      - name: Publish crate
+        if: github.event_name == 'release'
+        env:
+          CRATES_TOKEN: ${{ secrets.CRATES_TOKEN }}
+        run: cargo +${{ env.RUST_VERSION }} publish --locked --manifest-path interface/Cargo.toml --token "$CRATES_TOKEN"

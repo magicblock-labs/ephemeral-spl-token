@@ -23,6 +23,7 @@ jobs:
         ${{
           startsWith(inputs.tag || github.event.release.tag_name, 'spl-tokens-api@') && 'Private Payment API' ||
           startsWith(inputs.tag || github.event.release.tag_name, 'ephemeral-token-program@') && 'Ephemeral SPL Token Program' ||
+          startsWith(inputs.tag || github.event.release.tag_name, 'ephemeral-spl-interface@') && 'Ephemeral SPL Token Interface' ||
           startsWith(inputs.tag || github.event.release.tag_name, 'ephemeral-spl-api@') && 'Ephemeral SPL Token API' ||
           'Ephemeral SPL Token'
         }}
