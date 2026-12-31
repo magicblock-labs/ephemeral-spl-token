@@ -12,7 +12,7 @@ use crate::{
     instruction::ESplInternalInstruction,
     processor::internal::{
         get_associated_token_address, read_token_account, shuttle_delegation::DEFAULT_ESCROW_INDEX,
-        unwrap_pda::NATIVE_MINT, validate_token_account,
+        unwrap_pda::NATIVE_MINT, validate_owner_settlement_token_account, validate_token_account,
     },
 };
 
@@ -120,12 +120,7 @@ pub fn process_async_shuttle_close(accounts: &[AccountView], instruction_data: &
         Some(shuttle_info.address()),
         Some(token_program_info.address()),
     )?;
-    validate_token_account(
-        refund_token_info,
-        &mint,
-        Some(&shuttle.owner),
-        Some(token_program_info.address()),
-    )?;
+    validate_owner_settlement_token_account(refund_token_info, &mint, &shuttle.owner, token_program_info.address())?;
 
     schedule_shuttle_close_after_undelegate(
         executor,
