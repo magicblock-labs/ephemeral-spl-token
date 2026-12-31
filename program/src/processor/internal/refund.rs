@@ -1,4 +1,5 @@
 use ephemeral_rollups_pinocchio::{
+    acl::{consts::PERMISSION_PROGRAM_ID, pda::permission_pda_from_permissioned_account},
     consts::{MAGIC_CONTEXT_ID, MAGIC_PROGRAM_ID},
     intent_bundle::{ActionCallback, ShortAccountMeta},
     pda::magic_fee_vault_pda_from_validator,
@@ -19,7 +20,7 @@ use crate::{
             invoke_standalone_action, IntentBundleAccounts, QueueSignerState, QueuedTransferActionBuilder,
             EXECUTE_READY_QUEUED_TRANSFER_ESCROW_INDEX,
         },
-        token_program_for_kind, CALLBACK_SIGNER,
+        token_program_for_kind, GroupReceiptAccounts, CALLBACK_SIGNER, MAGIC_VAULT_ID,
     },
 };
 
@@ -27,21 +28,17 @@ pub(crate) const MAX_REFUND_RETRIES: u8 = 5;
 
 pub(crate) struct RefundOnFailureAccounts<'a> {
     callback_signer: &'a AccountView,
-    pub(crate) refund_destination_owner: &'a AccountView,
-    pub(crate) queue_info: &'a AccountView,
+    receipt: &'a GroupReceiptAccounts<'a>,
     magic_fee_vault_info: &'a AccountView,
     magic_context_info: &'a AccountView,
-    magic_program_info: &'a AccountView,
 }
 
 impl<'a> RefundOnFailureAccounts<'a> {
     pub(crate) fn try_new(
         callback_signer: &'a AccountView,
-        refund_destination_owner: &'a AccountView,
-        queue_info: &'a AccountView,
+        receipt: &'a GroupReceiptAccounts<'a>,
         magic_fee_vault_info: &'a AccountView,
         magic_context_info: &'a AccountView,
-        magic_program_info: &'a AccountView,
     ) -> Result<Self, ProgramError> {
         if !callback_signer.is_signer() || get_stack_height() != TRANSACTION_LEVEL_STACK_HEIGHT + 1 {
             debug_log!("Missing authority to execute callback!");
@@ -58,19 +55,17 @@ impl<'a> RefundOnFailureAccounts<'a> {
             ProgramError::InvalidSeeds
         );
         require_eq_keys!(
-            magic_program_info.address(),
+            receipt.magic_program.address(),
             &MAGIC_PROGRAM_ID,
             ProgramError::InvalidSeeds
         );
-        require_owned_by!(queue_info, &crate::ID);
+        require_owned_by!(receipt.queue_info, &crate::ID);
 
         Ok(Self {
             callback_signer,
-            refund_destination_owner,
-            queue_info,
+            receipt,
             magic_fee_vault_info,
             magic_context_info,
-            magic_program_info,
         })
     }
 }
@@ -87,12 +82,16 @@ pub(crate) fn schedule_refund_on_failure(
 
     let RefundOnFailureAccounts {
         callback_signer,
-        refund_destination_owner,
-        queue_info,
+        receipt,
         magic_fee_vault_info,
         magic_context_info,
-        magic_program_info,
     } = accounts;
+    let GroupReceiptAccounts {
+        source: refund_destination_owner,
+        queue_info,
+        magic_program: magic_program_info,
+        ..
+    } = receipt;
 
     let queue_data = unsafe { queue_info.borrow_unchecked() };
     let (header, _) = queue_views_checked(queue_data)?;
@@ -107,18 +106,20 @@ pub(crate) fn schedule_refund_on_failure(
     let token_program = token_program_for_kind(header.token_program_kind()?);
     let (vault, _) = Address::find_program_address(&[mint.as_ref()], &crate::ID);
 
-    let callback_accounts = create_callback_accounts(
-        callback_signer.address(),
-        refund_destination_owner.address(),
-        queue_info.address(),
-        magic_fee_vault_info.address(),
-    );
+    let callback_accounts =
+        create_callback_accounts(callback_signer.address(), receipt, magic_fee_vault_info.address());
+    // As in the transfer callback, a receipt without a permission leaves its accounts out.
+    let callback_accounts = if receipt.permission.is_some() {
+        &callback_accounts[..]
+    } else {
+        &callback_accounts[..CALLBACK_ACCOUNTS_WITHOUT_RECEIPT_PERMISSION]
+    };
     let encoded_refund_args = RefundOnFailureArgs {
         amount,
         retries_left: retries_left - 1,
     }
     .encode()?;
-    let callback = create_callback(&callback_accounts, &encoded_refund_args);
+    let callback = create_callback(callback_accounts, &encoded_refund_args);
 
     let action_builder = QueuedTransferActionBuilder::new(
         queue_info,
@@ -163,23 +164,24 @@ pub(crate) struct RefundOnFailureArgs {
     pub retries_left: u8,
 }
 
+const CALLBACK_ACCOUNTS_WITHOUT_RECEIPT_PERMISSION: usize = 8;
+
 fn create_callback_accounts(
     callback_signer: &Address,
-    refund_destination_owner: &Address,
-    queue: &Address,
+    receipt: &GroupReceiptAccounts<'_>,
     magic_fee_vault: &Address,
-) -> [ShortAccountMeta; 6] {
+) -> [ShortAccountMeta; 10] {
     [
         ShortAccountMeta {
             pubkey: callback_signer.clone(),
             is_writable: false,
         },
         ShortAccountMeta {
-            pubkey: refund_destination_owner.clone(),
+            pubkey: receipt.source.address().clone(),
             is_writable: false,
         },
         ShortAccountMeta {
-            pubkey: queue.clone(),
+            pubkey: receipt.queue_info.address().clone(),
             is_writable: true,
         },
         ShortAccountMeta {
@@ -194,11 +196,27 @@ fn create_callback_accounts(
             pubkey: MAGIC_PROGRAM_ID,
             is_writable: false,
         },
+        ShortAccountMeta {
+            pubkey: receipt.group_receipt_info.address().clone(),
+            is_writable: true,
+        },
+        ShortAccountMeta {
+            pubkey: MAGIC_VAULT_ID,
+            is_writable: true,
+        },
+        ShortAccountMeta {
+            pubkey: permission_pda_from_permissioned_account(receipt.group_receipt_info.address()),
+            is_writable: true,
+        },
+        ShortAccountMeta {
+            pubkey: PERMISSION_PROGRAM_ID,
+            is_writable: false,
+        },
     ]
 }
 
 fn create_callback<'a>(accounts: &'a [ShortAccountMeta], payload: &'a [u8]) -> ActionCallback<'a> {
-    const CALLBACK_COMPUTE_UNITS: u32 = 100_000;
+    const CALLBACK_COMPUTE_UNITS: u32 = 120_000;
 
     ActionCallback {
         destination_program: crate::ID,
@@ -217,8 +235,8 @@ fn log_refund_permanently_failed(accounts: &RefundOnFailureAccounts<'_>, amount:
         pinocchio_log::log!(
             "Refund permanently failed: amount={} destination={} queue={}",
             amount,
-            accounts.refund_destination_owner.address().to_string().as_str(),
-            accounts.queue_info.address().to_string().as_str(),
+            accounts.receipt.source.address().to_string().as_str(),
+            accounts.receipt.queue_info.address().to_string().as_str(),
         );
     }
 }

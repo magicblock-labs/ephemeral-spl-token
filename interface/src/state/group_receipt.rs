@@ -19,6 +19,19 @@ impl<'a> GroupReceipt<'a> {
         self.items_len() == self.splits() as usize
     }
 
+    /// Returns `true` if every transfer was either delivered or refunded
+    pub fn is_settled(&self) -> bool {
+        self.all_transfer_completed()
+            && self
+                .items()
+                .is_ok_and(|items| items.iter().all(|item| item.ok() || item.refunded()))
+    }
+
+    /// Sets the deposited amount that the group's transfers add up to
+    pub fn set_amount(&mut self, amount: u64) {
+        self.header.pending_amount = amount.to_le_bytes();
+    }
+
     /// Creates a view on initialized `GroupReceipt`
     ///
     /// # Safety
@@ -54,19 +67,42 @@ impl<'a> GroupReceipt<'a> {
     }
 
     /// Records transfer, adding item and updating state accordingly
-    /// `Err(item)` - if capacity exceeded
+    /// `Err(item)` - if capacity or the deposited amount is exceeded
     pub fn record_transfer(&mut self, item: TransferReceipt) -> Result<(), TransferReceipt> {
         let length = self.header.transfers_completed as usize;
         let capacity = self.splits() as usize;
         if length >= capacity {
             return Err(item);
         }
+        let Some(pending_amount) = u64::from_le_bytes(self.header.pending_amount).checked_sub(item.amount) else {
+            return Err(item);
+        };
+        self.set_amount(pending_amount);
 
         let item_start = self.initialized_items_bytes();
         let item_range = item_start..item_start + TransferReceipt::SIZE;
         self.items_data[item_range].copy_from_slice(bytemuck::bytes_of(&item));
         self.header.transfers_completed += 1;
 
+        Ok(())
+    }
+
+    /// Records the outcome of a refund attempt for a failed transfer.
+    /// Fails if no failed transfer awaits a refund with this amount and `retries_left`.
+    pub fn record_refund(&mut self, amount: u64, retries_left: u8, ok: bool) -> Result<(), ProgramError> {
+        let initialized_items_bytes = self.initialized_items_bytes();
+        let items: &mut [TransferReceipt] =
+            bytemuck::try_cast_slice_mut(&mut self.items_data[..initialized_items_bytes])
+                .map_err(|_| ProgramError::InvalidAccountData)?;
+        let item = items
+            .iter_mut()
+            .find(|item| {
+                !item.ok() && !item.refunded() && item.amount == amount && item.refund_retries_left == retries_left
+            })
+            .ok_or(ProgramError::InvalidArgument)?;
+
+        item.refunded = ok as u8;
+        item.refund_retries_left = retries_left.saturating_sub(1);
         Ok(())
     }
 
@@ -102,9 +138,11 @@ pub struct GroupReceiptHeader {
     transfers_completed: u32,
     /// PDA bump for receipt.
     bump: u8,
+    /// Deposited amount (u64 LE) not yet recorded by a completed transfer.
+    pending_amount: [u8; 8],
     /// Reserved for future fields without migration.
     /// Sized to pad header to 24 bytes so items (align 8) start at an 8-byte-aligned offset.
-    _reserved: [u8; 11],
+    _reserved: [u8; 3],
 }
 
 impl GroupReceiptHeader {
@@ -116,7 +154,8 @@ impl GroupReceiptHeader {
             splits,
             bump,
             transfers_completed: 0,
-            _reserved: [0; 11],
+            pending_amount: [0; 8],
+            _reserved: [0; 3],
         }
     }
 
@@ -154,7 +193,11 @@ pub struct TransferReceipt {
     amount: u64,
     /// Whether the transfer action failed (0) or succeeded otherwise
     ok: u8,
-    _reserved: [u8; 7],
+    /// Whether a failed transfer was refunded to its source
+    refunded: u8,
+    /// Refund attempts left for a failed transfer
+    refund_retries_left: u8,
+    _reserved: [u8; 5],
 }
 
 const _: () = assert!(core::mem::size_of::<Signature>() == 64);
@@ -168,8 +211,15 @@ impl TransferReceipt {
             signature: signature.unwrap_or(Signature::zeroed()),
             amount,
             ok: ok as u8,
-            _reserved: [0; 7],
+            refunded: 0,
+            refund_retries_left: 0,
+            _reserved: [0; 5],
         }
+    }
+
+    pub fn with_refund_retries(mut self, retries_left: u8) -> Self {
+        self.refund_retries_left = retries_left;
+        self
     }
 
     pub fn signature(&self) -> Option<&Signature> {
@@ -186,6 +236,10 @@ impl TransferReceipt {
 
     pub fn ok(&self) -> bool {
         self.ok != 0
+    }
+
+    pub fn refunded(&self) -> bool {
+        self.refunded != 0
     }
 }
 
@@ -207,7 +261,8 @@ mod tests {
 
     fn init_data(id: u32, splits: u32, bump: u8) -> std::vec::Vec<u8> {
         let mut data = std::vec![0u8; GroupReceipt::required_size(splits as usize)];
-        let header = GroupReceiptHeader::new(id, bump, splits);
+        let mut header = GroupReceiptHeader::new(id, bump, splits);
+        header.pending_amount = 500u64.to_le_bytes();
         data[..GroupReceiptHeader::SIZE].copy_from_slice(bytemuck::bytes_of(&header));
         data
     }
@@ -242,6 +297,34 @@ mod tests {
         let mut gr = unsafe { GroupReceipt::from_data_mut(&mut data) }.unwrap();
         gr.record_transfer(TransferReceipt::new(None, 100, true)).ok().unwrap();
         assert!(gr.record_transfer(TransferReceipt::new(None, 50, false)).is_err());
+    }
+
+    #[test]
+    fn record_transfer_fails_above_deposited_amount() {
+        let mut data = init_data(1, 2, 0);
+        let mut gr = unsafe { GroupReceipt::from_data_mut(&mut data) }.unwrap();
+        gr.record_transfer(TransferReceipt::new(None, 300, true)).ok().unwrap();
+        assert!(gr.record_transfer(TransferReceipt::new(None, 201, false)).is_err());
+        gr.record_transfer(TransferReceipt::new(None, 200, false)).ok().unwrap();
+    }
+
+    #[test]
+    fn record_refund_settles_failed_transfer_once() {
+        let mut data = init_data(1, 2, 0);
+        let mut gr = unsafe { GroupReceipt::from_data_mut(&mut data) }.unwrap();
+        gr.record_transfer(TransferReceipt::new(None, 100, true)).ok().unwrap();
+        gr.record_transfer(TransferReceipt::new(None, 50, false).with_refund_retries(4))
+            .ok()
+            .unwrap();
+        assert!(!gr.is_settled());
+
+        assert!(gr.record_refund(100, 4, false).is_err());
+        assert!(gr.record_refund(50, 3, false).is_err());
+        gr.record_refund(50, 4, false).unwrap();
+        assert!(gr.record_refund(50, 4, true).is_err());
+        gr.record_refund(50, 3, true).unwrap();
+        assert!(gr.is_settled());
+        assert!(gr.record_refund(50, 2, true).is_err());
     }
 
     #[test]

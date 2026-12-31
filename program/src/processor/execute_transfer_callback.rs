@@ -1,7 +1,7 @@
 use ephemeral_spl_interface::{
-    debug_log, require, require_eq_keys, require_n_accounts, require_owned_by,
+    debug_log, require_eq_keys, require_n_accounts, require_owned_by,
     state::{
-        group_receipt::{GroupReceipt, TransferReceipt},
+        group_receipt::TransferReceipt,
         transfer_queue::{queue_views_checked, TransferQueueHeader},
     },
 };
@@ -9,12 +9,10 @@ use pinocchio::{error::ProgramError, AccountView, ProgramResult};
 use solana_instruction::{syscalls::get_stack_height, TRANSACTION_LEVEL_STACK_HEIGHT};
 use wheels::layout::Decodable as _;
 
-#[cfg(feature = "logging")]
-use crate::processor::internal::group_receipt_log;
 use crate::processor::internal::{
     callbacks::MagicResponseView,
-    group_receipt::{derive_group_receipt_id, TransferCallbackArgs, TransferCallbackArgsView},
-    group_receipt_close,
+    group_receipt::{TransferCallbackArgs, TransferCallbackArgsView},
+    group_receipt_close_if_settled, group_receipt_load,
     refund::{schedule_refund_on_failure, RefundOnFailureAccounts, MAX_REFUND_RETRIES},
     GroupReceiptAccounts, GroupReceiptPermissionAccounts, CALLBACK_SIGNER,
 };
@@ -96,17 +94,17 @@ pub fn process_execute_transfer_callback(accounts: &[AccountView], instruction_d
     let response = MagicResponseView::deserialize(instruction_data)?;
     let args = TransferCallbackArgs::decode(response.data)?;
 
-    // Handles group receipt flow
-    handle_group_receipt(
+    let receipt_accounts = GroupReceiptAccounts {
+        group_receipt_info: group_receipt,
         queue_info,
-        group_receipt,
         source,
         magic_vault,
         magic_program,
         permission,
-        &args,
-        &response,
-    )?;
+    };
+
+    // Handles group receipt flow
+    handle_group_receipt(&receipt_accounts, &args, &response)?;
 
     // Handles refunds
     if !response.ok {
@@ -126,14 +124,7 @@ pub fn process_execute_transfer_callback(accounts: &[AccountView], instruction_d
 
         if let Some((magic_fee_vault, magic_context)) = maybe_refund {
             return schedule_refund_on_failure(
-                &RefundOnFailureAccounts::try_new(
-                    callback_signer,
-                    source,
-                    queue_info,
-                    magic_fee_vault,
-                    magic_context,
-                    magic_program,
-                )?,
+                &RefundOnFailureAccounts::try_new(callback_signer, &receipt_accounts, magic_fee_vault, magic_context)?,
                 args.amount(),
                 MAX_REFUND_RETRIES,
             );
@@ -168,17 +159,14 @@ fn validate_common(
 /// Handles group receipt flow
 /// 1. Receipt doesn't exist - create
 /// 2. Update receipt
-/// 3. Closes if this is the last transfer
-fn handle_group_receipt<'a>(
-    queue_info: &'a AccountView,
-    group_receipt_info: &'a AccountView,
-    source: &'a AccountView,
-    magic_vault: &'a AccountView,
-    magic_program: &'a AccountView,
-    permission: Option<GroupReceiptPermissionAccounts<'a>>,
+/// 3. Closes if every transfer is settled
+fn handle_group_receipt(
+    accounts: &GroupReceiptAccounts<'_>,
     args: &TransferCallbackArgsView<'_>,
     response: &MagicResponseView,
 ) -> ProgramResult {
+    #[cfg(feature = "logging")]
+    let group_receipt_info = accounts.group_receipt_info;
     debug_log!({
         use alloc::string::ToString;
         pinocchio_log::log!(
@@ -190,49 +178,18 @@ fn handle_group_receipt<'a>(
         );
     });
 
-    if !group_receipt_info.owned_by(&crate::ID) {
-        debug_log!("Group receipt expected to be initialized");
-        return Err(ProgramError::InvalidAccountOwner);
-    }
-
-    let mut group_receipt = GroupReceipt::new(group_receipt_info)?;
+    let mut group_receipt = group_receipt_load(accounts)?;
     if group_receipt.id() != args.group_id() {
         debug_log!("Callback with wrong group id");
         return Err(ProgramError::InvalidArgument);
     }
 
-    let (expected_group_receipt, _) =
-        derive_group_receipt_id(queue_info.address(), source.address(), group_receipt.id());
-    require!(
-        expected_group_receipt.eq(group_receipt_info.address()),
-        ProgramError::InvalidAccountData
-    );
-
     group_receipt
-        .record_transfer(TransferReceipt::new(
-            response.signature.copied(),
-            args.amount(),
-            response.ok,
-        ))
+        .record_transfer(
+            TransferReceipt::new(response.signature.copied(), args.amount(), response.ok)
+                .with_refund_retries(MAX_REFUND_RETRIES - 1),
+        )
         .map_err(|_| ProgramError::InvalidInstructionData)?;
 
-    // If no transfers left - close account
-    if group_receipt.all_transfer_completed() {
-        #[cfg(feature = "logging")]
-        group_receipt_log(&group_receipt);
-
-        group_receipt_close(
-            &GroupReceiptAccounts {
-                group_receipt_info,
-                queue_info,
-                source,
-                magic_vault,
-                magic_program,
-                permission,
-            },
-            group_receipt,
-        )
-    } else {
-        Ok(())
-    }
+    group_receipt_close_if_settled(accounts, group_receipt)
 }

@@ -315,7 +315,8 @@ pub fn process_deposit_and_queue_transfer(accounts: &[AccountView], instruction_
         group_receipt_bump,
         group_id,
         args.split(),
-    )?;
+    )?
+    .set_amount(amount);
 
     debug_log!({
         use alloc::string::ToString;

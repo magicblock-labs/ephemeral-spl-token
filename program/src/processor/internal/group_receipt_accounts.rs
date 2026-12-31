@@ -5,7 +5,7 @@ use ephemeral_rollups_pinocchio::acl::{
     types::{EphemeralMembersArgs, Member, MemberFlags},
 };
 use ephemeral_spl_interface::{
-    require_eq_keys, require_ok,
+    require_eq_keys, require_ok, require_owned_by,
     state::{
         group_receipt,
         group_receipt::GroupReceipt,
@@ -21,7 +21,7 @@ use solana_address::Address;
 
 use super::{
     ephemeral_account::{close_ephemeral_account, create_ephemeral_account},
-    group_receipt::GROUP_RECEIPT_SEED,
+    group_receipt::{derive_group_receipt_id, GROUP_RECEIPT_SEED},
 };
 
 const CREATE_GROUP_RECEIPT_PERMISSION_IX_DATA_LEN: usize = 8 + 1 + 33;
@@ -108,16 +108,45 @@ pub(crate) fn group_receipt_create<'a>(
     GroupReceipt::new(accounts.group_receipt_info)
 }
 
+/// Loads the receipt, checking that it belongs to the given queue and source.
+pub(crate) fn group_receipt_load<'a>(accounts: &GroupReceiptAccounts<'a>) -> Result<GroupReceipt<'a>, ProgramError> {
+    require_owned_by!(accounts.group_receipt_info, &crate::ID);
+    let group_receipt = GroupReceipt::new(accounts.group_receipt_info)?;
+    let (expected_group_receipt, _) = derive_group_receipt_id(
+        accounts.queue_info.address(),
+        accounts.source.address(),
+        group_receipt.id(),
+    );
+    require_eq_keys!(
+        &expected_group_receipt,
+        accounts.group_receipt_info.address(),
+        ProgramError::InvalidAccountData
+    );
+    Ok(group_receipt)
+}
+
+/// Closes the receipt once every transfer was either delivered or refunded.
+pub(crate) fn group_receipt_close_if_settled(
+    accounts: &GroupReceiptAccounts<'_>,
+    group_receipt: GroupReceipt<'_>,
+) -> ProgramResult {
+    if !group_receipt.is_settled() {
+        return Ok(());
+    }
+
+    #[cfg(feature = "logging")]
+    group_receipt_log(&group_receipt);
+
+    group_receipt_close(accounts, group_receipt)
+}
+
 /// Closes the group receipt account, refunding rent to the queue PDA.
 /// Consumes the receipt since the account is no longer valid after closing.
 ///
 /// When permission accounts are provided, first closes the receipt's ephemeral
 /// ACL permission (rent refunds to the queue). Skipped for receipts created by
 /// the legacy account shape, which have no permission.
-pub(crate) fn group_receipt_close(
-    accounts: &GroupReceiptAccounts<'_>,
-    group_receipt: GroupReceipt<'_>,
-) -> ProgramResult {
+fn group_receipt_close(accounts: &GroupReceiptAccounts<'_>, group_receipt: GroupReceipt<'_>) -> ProgramResult {
     let (header, _) = queue_views_checked(unsafe { accounts.queue_info.borrow_unchecked() })?;
     let queue_bump_seed = [header.bump];
     let queue_signer_seeds = [
@@ -257,7 +286,7 @@ fn source_member(source: &Address) -> Member {
 
 #[cfg(feature = "logging")]
 #[inline(never)]
-pub(crate) fn group_receipt_log(group_receipt: &GroupReceipt<'_>) {
+fn group_receipt_log(group_receipt: &GroupReceipt<'_>) {
     use alloc::string::ToString;
 
     pinocchio_log::log!(
